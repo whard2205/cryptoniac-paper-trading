@@ -1,0 +1,9 @@
+yfinance
+pandas
+numpy
+scipy
+scikit-learn
+xgboost
+requests
+matplotlib
+schedule
