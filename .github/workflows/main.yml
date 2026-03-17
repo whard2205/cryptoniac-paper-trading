@@ -1,0 +1,40 @@
+name: 📊 Cryptoniac Paper Trading
+
+on:
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  paper-trade:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install
+        run: pip install -r requirements.txt -q
+
+      - name: Run
+        env:
+          TELEGRAM_TOKEN:   ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python paper_trading_bot.py
+
+      - name: Save logs
+        run: |
+          git config user.email "bot@cryptoniac.id"
+          git config user.name "Cryptoniac Bot"
+          git pull origin main
+          git add paper_trading_log/
+          git diff --staged --quiet && exit 0
+          git commit -m "📈 $(date +'%Y-%m-%d')"
+          git push
+
