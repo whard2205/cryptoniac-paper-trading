@@ -41,7 +41,7 @@ jobs:
           pip install yfinance pandas numpy scipy requests matplotlib
 
       - name: Run paper trader
-        run: python paper_trader.py   # TANPA --reset flag
+        run: python paper_trading_bot.py   # TANPA --reset flag
 
       - name: Commit & push log files
         run: |
