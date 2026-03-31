@@ -11,6 +11,9 @@ Fixes & Improvements:
   ✅ Signal upgrade: ensemble RSI + MACD + BB + Volume + Regime
   ✅ Weekly chart ke Telegram: equity curve + allocation pie
   ✅ Simple backtest sebelum deploy
+  ✅ [FIX] Weekly report lock — tidak kirim 2x di hari yang sama
+  ✅ [FIX] Sharpe N/A guard — tidak tampil sampai >= 30 hari data
+  ✅ [FIX] Chart footer Sharpe — pakai formula yang sama dengan metrics()
 """
 
 # ============================================================
@@ -153,8 +156,6 @@ def build_weekly_chart(pnl_path: Path, trades_path: Path, cfg) -> Optional[bytes
         DARK  = "#0d1117"
         GREEN = "#00ff88"
         RED   = "#ff4466"
-        GOLD  = "#ffd700"
-        BLUE  = "#4488ff"
         GRAY  = "#8b949e"
         WHITE = "#e6edf3"
 
@@ -205,8 +206,6 @@ def build_weekly_chart(pnl_path: Path, trades_path: Path, cfg) -> Optional[bytes
         ax2.bar(recent.index, recent.values * 100, color=colors,
                 width=0.8, zorder=3)
         ax2.axhline(0, color=GRAY, linewidth=0.8)
-        ax2.set_title("Daily P&L (%) — 30 hari terakhir",
-                      color=WHITE, fontsize=9, fontweight="bold")
         ax2.set_ylabel("%", color=GRAY, fontsize=8)
         ax2.xaxis.set_major_formatter(mdates.DateFormatter("%d/%m"))
         ax2.xaxis.set_major_locator(mdates.WeekdayLocator(byweekday=0))
@@ -250,12 +249,18 @@ def build_weekly_chart(pnl_path: Path, trades_path: Path, cfg) -> Optional[bytes
                     ax3.set_title("Current Allocation",
                                   color=WHITE, fontsize=9, fontweight="bold")
 
-        # ── Footer ───────────────────────────────────────────
-        days    = len(df)
-        sharpe  = df["daily_return"].mean() / (df["daily_return"].std() + 1e-8) * np.sqrt(252)
+        # ── Footer — ✅ FIX: Sharpe pakai formula yang sama dengan metrics() ──
+        n = len(df)
+        ret_s  = df["daily_return"]
+        eq_s   = (1 + ret_s).cumprod()
+        ar     = eq_s.iloc[-1] ** (252 / n) - 1
+        av     = ret_s.std() * np.sqrt(252)
+        sharpe = float(ar / av) if (av > 0 and n >= 30) else 0.0
+        sharpe_label = f"Sharpe: {sharpe:.2f}" if n >= 30 else "Sharpe: N/A <30d"
+
         fig.text(0.5, 0.02,
-                 f"Cryptoniac.id | Day {days}/90 | "
-                 f"Sharpe: {sharpe:.2f} | {ts_wib()}",
+                 f"Cryptoniac.id | Day {n}/90 | "
+                 f"{sharpe_label} | {ts_wib()}",
                  ha="center", color=GRAY, fontsize=8)
 
         # ── Export ───────────────────────────────────────────
@@ -294,6 +299,9 @@ def send_daily_alert(result: dict, metrics: dict, cfg, pnl_path, trades_path):
     )
     rebal_reason = result.get("rebal_reason", "—")
 
+    # ✅ FIX: Sharpe label — N/A sampai 30 hari
+    sharpe_label = f"N/A <30d" if days < 30 else f"{sharpe:.2f}"
+
     # ── Daily message ────────────────────────────────────────
     send_telegram(
         f"📊 <b>PAPER TRADE UPDATE</b>\n"
@@ -307,9 +315,9 @@ def send_daily_alert(result: dict, metrics: dict, cfg, pnl_path, trades_path):
         f"\n🧠 BTC Signal: {sig_str} ({sig:.2f})\n"
         f"🔄 Rebalance: {rebal_reason}\n"
         f"\n⚖️ Top Weights:\n{top_w}\n"
-        f"\n📐 Sharpe: {sharpe:.2f} | MaxDD: {max_dd:.1%}\n"
+        f"\n📐 Sharpe: {sharpe_label} | MaxDD: {max_dd:.1%}\n"
         f"\n🚦 Go-Live: {days}/90 | "
-        f"{'🟢 On Track' if sharpe > 0.5 else '🟡 Building'}\n"
+        f"{'🟢 On Track' if days >= 30 and sharpe > 0.5 else '🟡 Building'}\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"<i>{ts_wib()}</i>"
     )
@@ -327,15 +335,22 @@ def send_daily_alert(result: dict, metrics: dict, cfg, pnl_path, trades_path):
             f"{action}"
         )
 
-    # ── Weekly report + chart tiap Senin ─────────────────────
-    if now_wib().weekday() == 0 and days > 0:
+    # ── ✅ FIX: Weekly report — lock file agar tidak kirim 2x ─
+    weekly_lock = Path(cfg.LOG_DIR) / "weekly_sent.txt"
+    already_sent = (
+        weekly_lock.exists() and
+        weekly_lock.read_text().strip() == today_wib()
+    )
+    if now_wib().weekday() == 0 and days > 0 and not already_sent:
+        weekly_lock.write_text(today_wib())
+
         # Kirim chart dulu
         chart_bytes = build_weekly_chart(pnl_path, trades_path, cfg)
         if chart_bytes:
             caption = (
                 f"📊 <b>Weekly Chart — Week {days // 7}</b>\n"
                 f"Cryptoniac.id | Phase 7C\n"
-                f"Total Return: {tot_ret:+.2%} | Sharpe: {sharpe:.2f}"
+                f"Total Return: {tot_ret:+.2%} | Sharpe: {sharpe_label}"
             )
             ok = send_telegram_photo(chart_bytes, caption)
             print(f"  {'✅' if ok else '❌'} Weekly chart sent to Telegram")
@@ -348,8 +363,8 @@ def send_daily_alert(result: dict, metrics: dict, cfg, pnl_path, trades_path):
             f"Cryptoniac.id | Phase 7C\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"📈 Total Return: {tot_ret:+.2%}\n"
-            f"📐 Sharpe: {sharpe:.2f}\n"
-            f"📉 Max DD: {max_dd:.2%}\n"
+            f"📐 Sharpe: {sharpe_label}\n"
+            f"📉 Max DD: {max_dd:.1%}\n"
             f"\n🚦 {days}/90 hari | "
             f"{'✅' if glc.get('sharpe_met') else '⏳'} Sharpe | "
             f"{'✅' if glc.get('max_dd_met') else '⏳'} DD\n"
@@ -397,17 +412,15 @@ class Config:
     HISTORY_DAYS:      int   = 120
 
     # ── Rebalance thresholds ──────────────────────────────────
-    DRIFT_THRESHOLD:   float = 0.05   # rebalance kalau drift > 5%
-    SIGNAL_THRESHOLD:  float = 0.65   # rebalance kalau signal kuat (>0.65 bull / <0.35 bear)
+    DRIFT_THRESHOLD:   float = 0.05
+    SIGNAL_THRESHOLD:  float = 0.65
 
     # ── Session windows (WIB, 24h) ────────────────────────────
-    # London open ≈ 14:00 WIB, NY open ≈ 19:00 WIB
     LONDON_START: int = 14
     LONDON_END:   int = 20
     NY_START:     int = 19
-    NY_END:       int = 4   # lewat tengah malam
+    NY_END:       int = 4
 
-    # Kalau False, bot tetap jalan di luar session (hanya P&L update, no rebalance)
     SESSION_ONLY_REBALANCE: bool = True
 
 
@@ -415,15 +428,8 @@ class Config:
 # SESSION DETECTOR
 # ============================================================
 def get_active_session(cfg: Config) -> Optional[str]:
-    """
-    Return session name kalau sekarang di dalam window trading.
-    London: 14:00–20:00 WIB
-    NY:     19:00–04:00 WIB (lintas tengah malam)
-    Overlap:19:00–20:00 WIB (London + NY)
-    """
     h = hour_wib()
     in_london = cfg.LONDON_START <= h < cfg.LONDON_END
-    # NY lintas tengah malam: 19–23 atau 0–4
     in_ny = (h >= cfg.NY_START) or (h < cfg.NY_END)
 
     if in_london and in_ny:
@@ -437,14 +443,13 @@ def get_active_session(cfg: Config) -> Optional[str]:
 
 
 def should_rebalance_session(cfg: Config) -> bool:
-    """True kalau sekarang dalam session aktif atau SESSION_ONLY_REBALANCE=False."""
     if not cfg.SESSION_ONLY_REBALANCE:
         return True
     return get_active_session(cfg) is not None
 
 
 # ============================================================
-# SIGNAL ENGINE (Upgraded)
+# SIGNAL ENGINE
 # ============================================================
 class SignalEngine:
     FNG_API     = "https://api.alternative.me/fng/"
@@ -525,15 +530,6 @@ class SignalEngine:
         return signals
 
     def get_ml_signal(self, price_data: dict) -> dict:
-        """
-        Upgraded signal ensemble:
-          1. Trend   — MA50 vs MA200, price vs MA200
-          2. Momentum— 1d/5d/20d returns, MACD histogram
-          3. Mean Rev— RSI(14), Bollinger %B
-          4. Volume  — OBV trend, volume spike
-          5. On-chain— FNG (fear & greed), hashrate, funding proxy
-        Final signal = weighted average, clipped to [0.1, 0.9]
-        """
         btc = price_data.get("BTC-USD")
         if btc is None:
             return {a: 0.5 for a in price_data}
@@ -550,10 +546,10 @@ class SignalEngine:
             price = c.iloc[-1]
 
             trend = 0.5
-            if price > ma200 and ma50 > ma200:       trend = 0.72   # strong bull
-            elif price > ma200 and ma50 <= ma200:    trend = 0.60   # weak bull
-            elif price < ma200 and ma50 < ma200:     trend = 0.28   # strong bear
-            elif price < ma200 and ma50 >= ma200:    trend = 0.40   # weak bear
+            if price > ma200 and ma50 > ma200:       trend = 0.72
+            elif price > ma200 and ma50 <= ma200:    trend = 0.60
+            elif price < ma200 and ma50 < ma200:     trend = 0.28
+            elif price < ma200 and ma50 >= ma200:    trend = 0.40
             scores.append(("trend", trend, 0.30))
 
             # ── 2. Momentum Score ─────────────────────────────
@@ -561,41 +557,35 @@ class SignalEngine:
             ret5  = float(c.pct_change(5).iloc[-1])
             ret20 = float(c.pct_change(20).iloc[-1])
 
-            # MACD: 12/26 EMA, signal 9
             ema12 = c.ewm(span=12, adjust=False).mean()
             ema26 = c.ewm(span=26, adjust=False).mean()
             macd  = ema12 - ema26
             sig9  = macd.ewm(span=9, adjust=False).mean()
             macd_hist = float((macd - sig9).iloc[-1])
             macd_std  = float((macd - sig9).rolling(30).std().iloc[-1] + 1e-8)
-            macd_norm = float(np.clip(macd_hist / macd_std, -2, 2))  # -2..2
+            macd_norm = float(np.clip(macd_hist / macd_std, -2, 2))
 
             mom = 0.5 + (ret5 * 2 + ret20 * 1.5 + macd_norm * 0.05) * 0.15
             mom = float(np.clip(mom, 0.1, 0.9))
             scores.append(("momentum", mom, 0.25))
 
             # ── 3. Mean Reversion Score ───────────────────────
-            # RSI(14)
             d     = c.diff()
             gain  = d.where(d > 0, 0).rolling(14).mean().iloc[-1]
             loss  = (-d.where(d < 0, 0)).rolling(14).mean().iloc[-1]
             rsi   = float(100 - 100 / (1 + gain / (loss + 1e-8)))
 
-            # Bollinger %B
             ma20  = c.rolling(20).mean().iloc[-1]
             sd20  = c.rolling(20).std().iloc[-1]
-            bb_b  = float((price - (ma20 - 2 * sd20)) / (4 * sd20 + 1e-8))  # 0..1
+            bb_b  = float((price - (ma20 - 2 * sd20)) / (4 * sd20 + 1e-8))
 
-            # RSI: oversold (<30) = buy, overbought (>70) = sell
             rsi_score = 0.5
             if rsi < 30:   rsi_score = 0.75
             elif rsi < 45: rsi_score = 0.60
             elif rsi > 70: rsi_score = 0.25
             elif rsi > 55: rsi_score = 0.40
 
-            # BB %B: below lower band = buy, above upper = sell
-            bb_score  = float(np.clip(1 - bb_b, 0.15, 0.85))
-
+            bb_score = float(np.clip(1 - bb_b, 0.15, 0.85))
             mr = (rsi_score * 0.6 + bb_score * 0.4)
             scores.append(("mean_rev", mr, 0.20))
 
@@ -603,18 +593,15 @@ class SignalEngine:
             vol_score = 0.5
             if v is not None:
                 try:
-                    # OBV direction
                     obv = (np.sign(c.diff()) * v).fillna(0).cumsum()
                     obv_ma = obv.rolling(20).mean()
                     obv_trend = 1 if obv.iloc[-1] > obv_ma.iloc[-1] else 0
 
-                    # Volume spike vs 20d avg
                     vol_avg   = v.rolling(20).mean().iloc[-1]
                     vol_spike = float(v.iloc[-1] / (vol_avg + 1e-8))
 
-                    # High volume + up = bullish; high volume + down = bearish
                     price_dir  = 1 if ret1 > 0 else -1
-                    vol_signal = price_dir * min(vol_spike, 3) / 3  # -1..1
+                    vol_signal = price_dir * min(vol_spike, 3) / 3
 
                     vol_score = float(np.clip(0.5 + obv_trend * 0.1 + vol_signal * 0.15, 0.2, 0.8))
                 except:
@@ -622,15 +609,12 @@ class SignalEngine:
             scores.append(("volume", vol_score, 0.15))
 
             # ── 5. On-chain Score ─────────────────────────────
-            # Ambil FNG langsung (sudah di-cache di get_onchain tapi kita ambil lagi)
             oc_score = 0.5
             try:
                 d2 = self._get(f"{self.FNG_API}?limit=1&format=json")
                 if d2 and "data" in d2:
-                    fng_val = float(d2["data"][0]["value"])  # 0..100
-                    # <25 = extreme fear = buy; >75 = extreme greed = sell
+                    fng_val = float(d2["data"][0]["value"])
                     oc_score = float(np.clip(fng_val / 100, 0.1, 0.9))
-                    # Invert: fear = opportunity
                     if fng_val < 25:
                         oc_score = 0.70
                     elif fng_val > 75:
@@ -640,9 +624,9 @@ class SignalEngine:
             scores.append(("onchain", oc_score, 0.10))
 
             # ── Ensemble ──────────────────────────────────────
-            total_w  = sum(w for _, _, w in scores)
-            final    = sum(s * w for _, s, w in scores) / total_w
-            signal   = float(np.clip(final, 0.1, 0.9))
+            total_w = sum(w for _, _, w in scores)
+            final   = sum(s * w for _, s, w in scores) / total_w
+            signal  = float(np.clip(final, 0.1, 0.9))
 
             print(f"  Signal breakdown:")
             for name, s, w in scores:
@@ -690,8 +674,8 @@ class PortfolioEngine:
         w_erc = (w_erc.clip(self.cfg.MIN_POSITION, self.cfg.MAX_POSITION)
                        .pipe(lambda x: x / x.sum()))
 
-        ew     = 1 / n
-        w_sig  = (ew + (sig - 0.5) * ew * 1.5).clip(
+        ew    = 1 / n
+        w_sig = (ew + (sig - 0.5) * ew * 1.5).clip(
             self.cfg.MIN_POSITION, self.cfg.MAX_POSITION)
         w_sig /= w_sig.sum()
 
@@ -716,20 +700,14 @@ class PortfolioEngine:
 
     def check_drift(self, current_w: pd.Series,
                     target_w: pd.Series) -> Tuple[float, bool]:
-        """Return (max_drift, needs_rebalance)."""
         drift = (current_w - target_w).abs().max()
         return float(drift), drift > self.cfg.DRIFT_THRESHOLD
 
 
 # ============================================================
-# BACKTEST (simple walk-forward)
+# BACKTEST
 # ============================================================
 def run_backtest(cfg: Config, n_days: int = 90):
-    """
-    Walk-forward backtest pakai data historis.
-    Bukan in-sample fitting — murni simulasi daily rebalance
-    dengan signal yang sama seperti live.
-    """
     print(f"\n{'='*60}")
     print(f"  📐 BACKTEST — {n_days} hari historis")
     print(f"{'='*60}")
@@ -742,7 +720,6 @@ def run_backtest(cfg: Config, n_days: int = 90):
         print("  ❌ No data for backtest")
         return
 
-    # Align semua aset
     idx = prices[cfg.ASSETS[0]].index
     for a in cfg.ASSETS[1:]:
         if a in prices:
@@ -753,22 +730,17 @@ def run_backtest(cfg: Config, n_days: int = 90):
         c = df["Close"].squeeze().reindex(idx)
         rets[asset] = c.pct_change().fillna(0)
     rets_df = pd.DataFrame(rets)
+    rets_df = rets_df.tail(n_days + 30)
 
-    # Pakai n_days terakhir
-    rets_df = rets_df.tail(n_days + 30)  # +30 untuk warmup signal
-
-    # Walk-forward
     pv      = cfg.INITIAL_CAPITAL
     weights = pd.Series(1 / len(cfg.ASSETS), index=cfg.ASSETS)
     pv_list = [pv]
     ret_list= []
 
-    for i in range(30, len(rets_df)):  # skip 30 warmup days
-        day_rets = rets_df.iloc[:i]
+    for i in range(30, len(rets_df)):
+        day_rets  = rets_df.iloc[:i]
         today_ret = rets_df.iloc[i]
 
-        # Signal pakai trailing data
-        btc_close = prices["BTC-USD"]["Close"].squeeze().reindex(idx).iloc[:i + rets_df.index[0].value]
         try:
             c      = prices["BTC-USD"]["Close"].squeeze().reindex(idx).iloc[max(0, i-120):i]
             ma200  = c.rolling(200).mean().iloc[-1] if len(c) >= 200 else c.mean()
@@ -781,7 +753,6 @@ def run_backtest(cfg: Config, n_days: int = 90):
 
         signals = {a: signal for a in cfg.ASSETS}
 
-        # Monday rebalance atau drift > threshold
         is_monday = rets_df.index[i].weekday() == 0
         tgt = port.compute_weights(day_rets, signals)
         port_ret_s = (day_rets * weights).sum(axis=1)
@@ -800,7 +771,6 @@ def run_backtest(cfg: Config, n_days: int = 90):
         pv_list.append(pv)
         ret_list.append(dr)
 
-    # Metrics
     ret_s   = pd.Series(ret_list)
     equity  = pd.Series(pv_list)
     tot_ret = equity.iloc[-1] / cfg.INITIAL_CAPITAL - 1
@@ -809,11 +779,10 @@ def run_backtest(cfg: Config, n_days: int = 90):
     sharpe  = ann_ret / (ann_vol + 1e-8)
     max_dd  = float((equity / equity.expanding().max() - 1).min())
 
-    # BTC benchmark
-    btc_r     = rets_df["BTC-USD"].iloc[30:]
-    btc_eq    = (1 + btc_r).cumprod() * cfg.INITIAL_CAPITAL
-    btc_ret   = float(btc_eq.iloc[-1] / cfg.INITIAL_CAPITAL - 1)
-    btc_sharpe= float(btc_r.mean() / (btc_r.std() + 1e-8) * np.sqrt(252))
+    btc_r      = rets_df["BTC-USD"].iloc[30:]
+    btc_eq     = (1 + btc_r).cumprod() * cfg.INITIAL_CAPITAL
+    btc_ret    = float(btc_eq.iloc[-1] / cfg.INITIAL_CAPITAL - 1)
+    btc_sharpe = float(btc_r.mean() / (btc_r.std() + 1e-8) * np.sqrt(252))
 
     print(f"\n  📊 Backtest Results ({len(ret_s)} hari)")
     print(f"  {'─'*44}")
@@ -880,12 +849,10 @@ class PaperTrader:
         print(f"📅 UPDATE — {ts_wib()}")
         print(f"{'='*60}")
 
-        # ── Session check ─────────────────────────────────────
-        session = get_active_session(self.cfg)
+        session    = get_active_session(self.cfg)
         in_session = session is not None
         print(f"\n⏰ Session: {session or 'Off-Hours (no rebalance)'}")
 
-        # ── Fetch prices ──────────────────────────────────────
         print("\n📊 Fetching prices...")
         price_data = self.sig_engine.get_prices()
         if not price_data:
@@ -897,7 +864,7 @@ class PaperTrader:
             if a in price_data:
                 idx = idx.intersection(price_data[a].index)
 
-        returns = {}
+        returns    = {}
         cur_prices = {}
         for asset, df in price_data.items():
             c = df["Close"].squeeze().reindex(idx)
@@ -909,24 +876,23 @@ class PaperTrader:
         for a, p in cur_prices.items():
             print(f"     {a:<10}: ${p:>12,.2f}")
 
-        # ── Signals ───────────────────────────────────────────
         print("\n🔗 On-chain signals...")
         onchain = self.sig_engine.get_onchain()
         for k, v in onchain.items():
             print(f"  {k:<18}: {v}")
 
         print("\n🧠 ML signal (ensemble)...")
-        ml_sig = self.sig_engine.get_ml_signal(price_data)
+        ml_sig  = self.sig_engine.get_ml_signal(price_data)
         btc_sig = ml_sig.get("BTC-USD", 0.5)
 
-        # ── Rebalance decision ────────────────────────────────
-        is_monday       = now_wib().weekday() == 0
+        is_monday            = now_wib().weekday() == 0
         drift, needs_drift_rebal = self.port_engine.check_drift(
             self.weights,
             self.port_engine.compute_weights(rets_df, ml_sig)
         )
-        strong_signal   = btc_sig >= self.cfg.SIGNAL_THRESHOLD or btc_sig <= (1 - self.cfg.SIGNAL_THRESHOLD)
-        can_rebal       = should_rebalance_session(self.cfg)
+        strong_signal = (btc_sig >= self.cfg.SIGNAL_THRESHOLD or
+                         btc_sig <= (1 - self.cfg.SIGNAL_THRESHOLD))
+        can_rebal     = should_rebalance_session(self.cfg)
 
         rebal  = False
         reason = []
@@ -965,7 +931,6 @@ class PaperTrader:
             arr = "↑" if chg > .02 else "↓" if chg < -.02 else "→"
             print(f"  {a:<12}{cur:>9.1%}{t:>9.1%}{chg:>+9.1%} {arr}")
 
-        # ── P&L ───────────────────────────────────────────────
         dr    = sum(self.weights.get(a, 0) * float(returns[a].iloc[-1])
                     for a in self.cfg.ASSETS if a in returns)
         gross = self.pv * dr
@@ -973,7 +938,6 @@ class PaperTrader:
         self.pv     += net
         self.weights = tgt
 
-        # ── Log ───────────────────────────────────────────────
         self._log_trade(tgt, cur_prices, c, to, ml_sig, onchain, session or "off-hours")
         self._log_pnl(dr, gross, net, c)
         self._log_sig(ml_sig, onchain, cur_prices)
@@ -997,7 +961,6 @@ class PaperTrader:
             "rebal_reason":    rebal_reason,
         }
 
-    # ── Logging ───────────────────────────────────────────────
     def _log_trade(self, w, p, c, to, sig, oc, session):
         row = {
             "date":            today_wib(),
@@ -1017,7 +980,7 @@ class PaperTrader:
         if self.trades_f.exists():
             old = pd.read_csv(self.trades_f, index_col=0)
             df  = pd.concat([old, df])
-            df  = df[~df.index.duplicated(keep="last")]   # ✅ dedup by date
+            df  = df[~df.index.duplicated(keep="last")]
         df.to_csv(self.trades_f)
 
     def _log_pnl(self, dr, gross, net, c):
@@ -1047,7 +1010,6 @@ class PaperTrader:
             df = df[~df.index.duplicated(keep="last")]
         df.to_csv(self.sig_f)
 
-    # ── Metrics ───────────────────────────────────────────────
     def metrics(self) -> dict:
         empty = {
             "days_traded": 0, "total_return": 0.0, "ann_return": 0.0,
@@ -1073,7 +1035,8 @@ class PaperTrader:
         n   = len(ret)
         ar  = eq.iloc[-1] ** (252 / n) - 1
         av  = ret.std() * np.sqrt(252)
-        sh  = ar / av if av > 0 else 0
+        # ✅ FIX: Sharpe 0.0 sampai data >= 30 hari
+        sh  = float(ar / av) if (av > 0 and n >= 30) else 0.0
         md  = float((eq / eq.expanding().max() - 1).min())
 
         ir = None
@@ -1126,8 +1089,9 @@ class PaperTrader:
         sh = m["sharpe"]
         dd = m["max_drawdown"]
         print(f"\n  📐 RISK")
+        sh_display = f"{sh:>7.3f}" if days >= 30 else "  N/A <30d"
         print(f"     {'✅' if sh >= .8 else '🟡' if sh > 0 else '⚠️ '} "
-              f"Sharpe : {sh:>7.3f}  (≥0.8)")
+              f"Sharpe : {sh_display}  (≥0.8)")
         print(f"     {'✅' if dd >= -.15 else '⚠️ '} "
               f"Max DD : {dd:>7.2%}  (≥-15%)")
         if m.get("ir_vs_btc") is not None:
