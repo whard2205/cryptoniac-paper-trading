@@ -99,6 +99,7 @@ TELEGRAM_TOKEN   = "8321441900:AAGWqBFO1KQ0xOT0gzqNUxxYhMIw8PWMpkY"
 TELEGRAM_CHAT_ID = "1034074437"
 
 
+# send_telegram
 def send_telegram(message: str, parse_mode: str = "HTML") -> bool:
     try:
         r = requests.post(
@@ -107,14 +108,18 @@ def send_telegram(message: str, parse_mode: str = "HTML") -> bool:
                   "text": message, "parse_mode": parse_mode},
             timeout=10
         )
-        return r.status_code == 200
+        data = r.json()
+        if not data.get("ok"):
+            print(f"  ⚠️  Telegram error: {data.get('description')}")
+            return False
+        return True
     except Exception as e:
         print(f"  ⚠️  Telegram error: {e}")
         return False
 
 
+# send_telegram_photo
 def send_telegram_photo(img_bytes: bytes, caption: str = "") -> bool:
-    """Kirim gambar (bytes) ke Telegram."""
     try:
         r = requests.post(
             f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendPhoto",
@@ -122,7 +127,11 @@ def send_telegram_photo(img_bytes: bytes, caption: str = "") -> bool:
             files={"photo": ("chart.png", img_bytes, "image/png")},
             timeout=30
         )
-        return r.status_code == 200
+        data = r.json()
+        if not data.get("ok"):
+            print(f"  ⚠️  Telegram photo error: {data.get('description')}")
+            return False
+        return True
     except Exception as e:
         print(f"  ⚠️  Telegram photo error: {e}")
         return False
