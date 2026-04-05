@@ -1,18 +1,18 @@
 {
   "days_traded": 7,
-  "total_return": -0.03640398051512117,
-  "ann_return": -0.7368399847057523,
-  "ann_vol": 0.27009222542927386,
+  "total_return": -0.013877784062799048,
+  "ann_return": -0.3953462561571496,
+  "ann_vol": 0.2607636050836895,
   "sharpe": 0.0,
-  "max_drawdown": -0.041634342546905234,
+  "max_drawdown": -0.03729735167590775,
   "total_costs": 2440.883730176404,
-  "ir_vs_btc": 1.92227526702636,
-  "last_updated": "2026-04-05T19:54:34.227746+07:00",
+  "ir_vs_btc": null,
+  "last_updated": "2026-04-05T22:25:44.279852+07:00",
   "go_live_check": {
     "min_days_met": false,
     "sharpe_met": false,
     "max_dd_met": true,
-    "ir_met": true,
+    "ir_met": false,
     "ready_for_live": false
   }
 }
