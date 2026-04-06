@@ -29,11 +29,11 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/pip
-          key: pip-cryptoniac-v2
+          key: pip-cryptoniac-v3      # ← naik ke v3
           restore-keys: pip-
 
       - name: Install dependencies
-        run: pip install yfinance pandas numpy scipy requests matplotlib xgboost scikit-learn
+        run: pip install --no-cache-dir yfinance pandas numpy scipy requests matplotlib xgboost scikit-learn
 
       - name: Run paper trader
         run: python paper_trading_bot.py
