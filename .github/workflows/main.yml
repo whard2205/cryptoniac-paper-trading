@@ -29,16 +29,16 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/pip
-          key: pip-cryptoniac
+          key: pip-cryptoniac-v2
           restore-keys: pip-
 
       - name: Install dependencies
-        run: pip install yfinance pandas numpy scipy requests matplotlib
+        run: pip install yfinance pandas numpy scipy requests matplotlib xgboost scikit-learn
 
       - name: Run paper trader
         run: python paper_trading_bot.py
 
-      - name: Save logs        # ← INI YANG DIPERBAIKI
+      - name: Save logs
         run: |
           git config user.name  "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
