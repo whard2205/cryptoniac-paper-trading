@@ -23,6 +23,13 @@ Fixes & Improvements:
                Walk-forward training, 70/30 blend dengan rule-based
                Top feature importance dilaporkan tiap run
   ✅ [FIX] Look-ahead bias — P&L pakai return hari sebelumnya
+
+  === v2 FIXES ===
+  ✅ [FIX-1] HISTORY_DAYS 120→300 — MA200 butuh data cukup agar XGBoost tidak NaN
+  ✅ [FIX-1] build_ml_features — hapus MA200, ganti MA20/MA50 yang realistis
+  ✅ [FIX-2] Per-asset XGBoost signal — tiap aset train model sendiri, bukan broadcast BTC
+  ✅ [FIX-3] Tiered slippage per-asset — BTC 7bps vs ADA 35bps (spread-aware)
+  ✅ [FIX-4] FNG standardized 0-1 scale di get_onchain() — tidak diinvert lagi
 """
 
 # ============================================================
@@ -62,12 +69,11 @@ import requests
 # XGBoost — graceful fallback kalau tidak terinstall
 try:
     from xgboost import XGBClassifier
-    from sklearn.model_selection import cross_val_score
     XGB_AVAILABLE = True
 except ImportError:
     XGB_AVAILABLE = False
-    print('  ⚠️  XGBoost not installed — fallback ke rule-based signal')
-    print('  Run: pip install xgboost scikit-learn')
+    print("  ⚠️  XGBoost not installed — fallback ke rule-based signal")
+    print("  Run: pip install xgboost scikit-learn")
 
 WIB = ZoneInfo("Asia/Jakarta")
 
@@ -140,6 +146,20 @@ def send_telegram_photo(img_bytes: bytes, caption: str = "") -> bool:
     except Exception as e:
         print(f"  ⚠️  Telegram photo error: {e}")
         return False
+
+
+# ============================================================
+# [FIX-3] TIERED SLIPPAGE PER ASSET
+# Spread BTC sangat berbeda dengan ADA/XRP di kondisi volatil
+# ============================================================
+SLIPPAGE_BPS_PER_ASSET = {
+    "BTC-USD": 7,
+    "ETH-USD": 10,
+    "BNB-USD": 10,
+    "SOL-USD": 15,
+    "XRP-USD": 25,
+    "ADA-USD": 35,
+}
 
 
 # ============================================================
@@ -223,7 +243,6 @@ def build_weekly_chart(pnl_path: Path, trades_path: Path, sig_path: Path, cfg) -
         ax1.axhline(cfg.INITIAL_CAPITAL, color=GRAY, linestyle="--",
                     linewidth=0.8, alpha=0.5, zorder=1)
 
-        # ✅ NEW: Benchmark overlay
         if sig_path.exists():
             try:
                 sdf     = pd.read_csv(sig_path, index_col=0, parse_dates=True)
@@ -231,23 +250,14 @@ def build_weekly_chart(pnl_path: Path, trades_path: Path, sig_path: Path, cfg) -
                 if len(px_cols) >= 2:
                     px_df   = sdf[px_cols].copy()
                     px_df.columns = [c.replace("px_", "").replace("_", "-") for c in px_cols]
-                    rets_bm = px_df.rename(
-                        columns=lambda c: c.replace("_", "-")
-                    ).pct_change().fillna(0).reindex(df.index).fillna(0)
-
+                    rets_bm = px_df.pct_change().fillna(0).reindex(df.index).fillna(0)
                     bm = compute_benchmarks(rets_bm, cfg.INITIAL_CAPITAL)
-                    ax1.plot(rets_bm.index,
-                             bm["btc_hodl"].reindex(rets_bm.index).values,
-                             color=GOLD, linewidth=1.2, linestyle="--",
-                             alpha=0.8, zorder=3, label="BTC HODL")
-                    ax1.plot(rets_bm.index,
-                             bm["equal_weight"].reindex(rets_bm.index).values,
-                             color=BLUE, linewidth=1.2, linestyle=":",
-                             alpha=0.8, zorder=3, label="Equal Weight")
-                    ax1.plot(rets_bm.index,
-                             bm["marketcap_w"].reindex(rets_bm.index).values,
-                             color=PURPLE, linewidth=1.2, linestyle="-.",
-                             alpha=0.8, zorder=3, label="MktCap Weight")
+                    ax1.plot(rets_bm.index, bm["btc_hodl"].reindex(rets_bm.index).values,
+                             color=GOLD, linewidth=1.2, linestyle="--", alpha=0.8, zorder=3, label="BTC HODL")
+                    ax1.plot(rets_bm.index, bm["equal_weight"].reindex(rets_bm.index).values,
+                             color=BLUE, linewidth=1.2, linestyle=":", alpha=0.8, zorder=3, label="Equal Weight")
+                    ax1.plot(rets_bm.index, bm["marketcap_w"].reindex(rets_bm.index).values,
+                             color=PURPLE, linewidth=1.2, linestyle="-.", alpha=0.8, zorder=3, label="MktCap Weight")
                     ax1.legend(loc="upper left", fontsize=7,
                                facecolor="#161b22", edgecolor=GRAY,
                                labelcolor=WHITE, framealpha=0.8)
@@ -258,8 +268,7 @@ def build_weekly_chart(pnl_path: Path, trades_path: Path, sig_path: Path, cfg) -
         dd       = equity / roll_max - 1
         ax1_dd   = ax1.twinx()
         ax1_dd.set_facecolor(DARK)
-        ax1_dd.fill_between(equity.index, dd.values, 0,
-                            alpha=0.18, color=RED, zorder=1)
+        ax1_dd.fill_between(equity.index, dd.values, 0, alpha=0.18, color=RED, zorder=1)
         ax1_dd.set_ylim(-0.5, 0.1)
         ax1_dd.tick_params(colors=RED, labelsize=7)
         ax1_dd.set_ylabel("Drawdown", color=RED, fontsize=8)
@@ -269,8 +278,7 @@ def build_weekly_chart(pnl_path: Path, trades_path: Path, sig_path: Path, cfg) -
         ax1.xaxis.set_major_locator(mdates.WeekdayLocator(byweekday=0))
         plt.setp(ax1.xaxis.get_majorticklabels(), rotation=30, ha="right")
         ax1.set_ylabel("Portfolio (Rp)", color=WHITE, fontsize=9)
-        ax1.yaxis.set_major_formatter(
-            plt.FuncFormatter(lambda x, _: f"Rp {x/1e6:.1f}jt"))
+        ax1.yaxis.set_major_formatter(plt.FuncFormatter(lambda x, _: f"Rp {x/1e6:.1f}jt"))
         ax1.set_title(
             f"Equity Curve  |  Strategy: {tot_ret:+.2%}  |  Max DD: {dd.min():.2%}",
             color=WHITE, fontsize=10, fontweight="bold", pad=8)
@@ -310,8 +318,7 @@ def build_weekly_chart(pnl_path: Path, trades_path: Path, sig_path: Path, cfg) -
                     )
                     for at in autotexts:
                         at.set_color(DARK); at.set_fontsize(7); at.set_fontweight("bold")
-                    ax3.set_title("Current Allocation",
-                                  color=WHITE, fontsize=9, fontweight="bold")
+                    ax3.set_title("Current Allocation", color=WHITE, fontsize=9, fontweight="bold")
 
         n      = len(df)
         ret_s  = df["daily_return"]
@@ -319,7 +326,7 @@ def build_weekly_chart(pnl_path: Path, trades_path: Path, sig_path: Path, cfg) -
         ar     = eq_s.iloc[-1] ** (252 / n) - 1
         av     = ret_s.std() * np.sqrt(252)
         sharpe = float(ar / av) if (av > 0 and n >= 30) else 0.0
-        sharpe_label = f"Sharpe: {sharpe:.2f}" if n >= 30 else "Sharpe: N/A (&lt;30d)"
+        sharpe_label = f"Sharpe: {sharpe:.2f}" if n >= 30 else "Sharpe: N/A (<30d)"
 
         fig.text(0.5, 0.02,
                  f"Cryptoniac.id | Day {n}/90 | {sharpe_label} | {ts_wib()}",
@@ -355,9 +362,8 @@ def send_daily_alert(result: dict, metrics: dict, cfg, pnl_path, trades_path, si
         for a, v in sorted(weights.items(), key=lambda x: -x[1])[:3]
     )
     rebal_reason = result.get("rebal_reason", "—")
-    sharpe_label = "N/A (&lt;30d)" if days < 30 else f"{sharpe:.2f}"
+    sharpe_label = "N/A (<30d)" if days < 30 else f"{sharpe:.2f}"
 
-    # ✅ NEW: 3-way benchmark comparison
     bm_line = ""
     try:
         if sig_path.exists():
@@ -366,9 +372,7 @@ def send_daily_alert(result: dict, metrics: dict, cfg, pnl_path, trades_path, si
             if len(px_cols) >= 2:
                 px_df   = sdf[px_cols].copy()
                 px_df.columns = [c.replace("px_", "").replace("_", "-") for c in px_cols]
-                rets_bm = px_df.rename(
-                    columns=lambda c: c.replace("_", "-")
-                ).pct_change().fillna(0)
+                rets_bm = px_df.pct_change().fillna(0)
                 bm      = compute_benchmarks(rets_bm, cfg.INITIAL_CAPITAL)
                 btc_bm  = float(bm["btc_hodl"].iloc[-1] / cfg.INITIAL_CAPITAL - 1)
                 ew_bm   = float(bm["equal_weight"].iloc[-1] / cfg.INITIAL_CAPITAL - 1)
@@ -425,10 +429,12 @@ def send_daily_alert(result: dict, metrics: dict, cfg, pnl_path, trades_path, si
         weekly_lock.write_text(today_wib())
         chart_bytes = build_weekly_chart(pnl_path, trades_path, sig_path, cfg)
         if chart_bytes:
-            ok = send_telegram_photo(chart_bytes,
+            ok = send_telegram_photo(
+                chart_bytes,
                 f"📊 <b>Weekly Chart — Week {days // 7}</b>\n"
                 f"Cryptoniac.id | Phase 7C\n"
-                f"Strategy: {tot_ret:+.2%} | Sharpe: {sharpe_label}")
+                f"Strategy: {tot_ret:+.2%} | Sharpe: {sharpe_label}"
+            )
             print(f"  {'✅' if ok else '❌'} Weekly chart sent")
         else:
             print("  ⚠️  Chart build failed")
@@ -477,17 +483,19 @@ class Config:
     MAX_LEVERAGE:       float = 1.0
     LOOKBACK_DAYS:      int   = 90
     TOTAL_COST_BPS:     float = 20.0
-    SLIPPAGE_BPS:       float = 10.0
+    # [FIX-3] Slippage sekarang per-asset via SLIPPAGE_BPS_PER_ASSET dict
+    # SLIPPAGE_BPS dan MARKET_IMPACT_BPS tetap sebagai fallback
+    SLIPPAGE_BPS:       float = 15.0   # fallback kalau asset tidak ada di dict
     MARKET_IMPACT_BPS:  float = 5.0
     MIN_PAPER_DAYS:     int   = 90
     TARGET_SHARPE:      float = 0.8
     TARGET_MAX_DD:      float = -0.15
     TARGET_IR:          float = 0.30
     LOG_DIR:            str   = "paper_trading_log"
-    HISTORY_DAYS:       int   = 120
+    # [FIX-1] HISTORY_DAYS 300 — cukup untuk MA50 + XGBoost training window
+    HISTORY_DAYS:       int   = 300
     DRIFT_THRESHOLD:    float = 0.05
     SIGNAL_THRESHOLD:   float = 0.65
-    # ✅ NEW: skip Monday rebalance kalau turnover terlalu kecil
     MIN_TURNOVER_REBAL: float = 0.02
     LONDON_START:       int   = 14
     LONDON_END:         int   = 20
@@ -512,67 +520,71 @@ def should_rebalance_session(cfg: Config) -> bool:
     return True if not cfg.SESSION_ONLY_REBALANCE else get_active_session(cfg) is not None
 
 
-
 # ============================================================
 # ML SIGNAL ENGINE
-# ✅ NEW: XGBoost classifier — replace rule-based if/else
-# Walk-forward: train on historical, predict on today
-# Fallback ke rule-based kalau data < 60 hari atau XGB tidak ada
+# [FIX-1] build_ml_features — hapus MA200, pakai MA20/MA50/MA100
+#          yang realistis untuk data 300 hari
+# [FIX-2] Per-asset XGBoost — tiap aset train model sendiri
 # ============================================================
 
 def build_ml_features(close: pd.Series, volume: pd.Series = None) -> pd.DataFrame:
     """
     Build feature matrix dari price data.
+    [FIX-1] Hapus MA200 (butuh 200+ baris, menyebabkan semua NaN dan XGBoost fallback).
+    Ganti dengan MA20/MA50/MA100 yang realistis untuk data 120-300 hari.
     Semua features dinormalisasi agar scale-invariant.
     """
     df = pd.DataFrame(index=close.index)
 
-    # ── Trend features ────────────────────────────────────────
-    ma50         = close.rolling(50).mean()
-    ma200        = close.rolling(200).mean()
-    df["price_vs_ma50"]  = close / (ma50 + 1e-8) - 1
-    df["price_vs_ma200"] = close / (ma200 + 1e-8) - 1
-    df["ma50_vs_ma200"]  = ma50 / (ma200 + 1e-8) - 1
+    # ── Trend features (MA20, MA50, MA100 — tidak pakai MA200 lagi) ──────────
+    ma20  = close.rolling(20).mean()
+    ma50  = close.rolling(50).mean()
+    ma100 = close.rolling(100).mean()
 
-    # ── Momentum features ─────────────────────────────────────
+    df["price_vs_ma20"]  = close / (ma20  + 1e-8) - 1   # short-term trend
+    df["price_vs_ma50"]  = close / (ma50  + 1e-8) - 1   # medium-term trend
+    df["price_vs_ma100"] = close / (ma100 + 1e-8) - 1   # longer-term trend
+    df["ma20_vs_ma50"]   = ma20  / (ma50  + 1e-8) - 1   # short vs medium
+    df["ma50_vs_ma100"]  = ma50  / (ma100 + 1e-8) - 1   # medium vs long
+
+    # ── Momentum features ─────────────────────────────────────────────────────
     df["ret1"]  = close.pct_change(1)
     df["ret5"]  = close.pct_change(5)
     df["ret10"] = close.pct_change(10)
     df["ret20"] = close.pct_change(20)
 
-    # ── MACD ──────────────────────────────────────────────────
+    # ── MACD ──────────────────────────────────────────────────────────────────
     ema12 = close.ewm(span=12, adjust=False).mean()
     ema26 = close.ewm(span=26, adjust=False).mean()
     macd  = ema12 - ema26
     sig9  = macd.ewm(span=9, adjust=False).mean()
-    macd_hist      = macd - sig9
-    macd_hist_std  = macd_hist.rolling(30).std() + 1e-8
-    df["macd_norm"] = macd_hist / macd_hist_std   # normalized histogram
+    macd_hist     = macd - sig9
+    macd_hist_std = macd_hist.rolling(30).std() + 1e-8
+    df["macd_norm"] = macd_hist / macd_hist_std   # normalized
 
-    # ── RSI ───────────────────────────────────────────────────
+    # ── RSI ───────────────────────────────────────────────────────────────────
     d    = close.diff()
     gain = d.where(d > 0, 0).rolling(14).mean()
     loss = (-d.where(d < 0, 0)).rolling(14).mean()
-    df["rsi"] = 100 - 100 / (1 + gain / (loss + 1e-8))
-    df["rsi_norm"] = df["rsi"] / 100  # scale 0-1
+    df["rsi"]      = 100 - 100 / (1 + gain / (loss + 1e-8))
+    df["rsi_norm"] = df["rsi"] / 100   # scale 0-1
 
-    # ── Bollinger %B ──────────────────────────────────────────
-    ma20 = close.rolling(20).mean()
+    # ── Bollinger %B ──────────────────────────────────────────────────────────
     sd20 = close.rolling(20).std() + 1e-8
     df["bb_pct"] = (close - (ma20 - 2*sd20)) / (4*sd20)
 
-    # ── Volatility regime ─────────────────────────────────────
+    # ── Volatility regime ─────────────────────────────────────────────────────
     ret_daily      = close.pct_change()
     df["vol_21"]   = ret_daily.rolling(21).std() * np.sqrt(252)
     df["vol_ratio"] = (ret_daily.rolling(5).std() /
-                       (ret_daily.rolling(21).std() + 1e-8))  # short/long vol
+                       (ret_daily.rolling(21).std() + 1e-8))
 
-    # ── Volume features ───────────────────────────────────────
+    # ── Volume features ───────────────────────────────────────────────────────
     if volume is not None:
-        vol_ma         = volume.rolling(20).mean() + 1e-8
-        df["vol_spike"]= volume / vol_ma
-        obv            = (np.sign(close.diff()) * volume).fillna(0).cumsum()
-        obv_ma         = obv.rolling(20).mean() + 1e-8
+        vol_ma          = volume.rolling(20).mean() + 1e-8
+        df["vol_spike"] = volume / vol_ma
+        obv             = (np.sign(close.diff()) * volume).fillna(0).cumsum()
+        obv_ma          = obv.rolling(20).mean() + 1e-8
         df["obv_ratio"] = obv / obv_ma
     else:
         df["vol_spike"] = 1.0
@@ -585,17 +597,12 @@ def train_xgb_signal(
     close: pd.Series,
     volume: pd.Series = None,
     min_train: int    = 60,
+    asset_name: str   = "UNKNOWN",
 ) -> Tuple[Optional[object], Optional[List[str]], float]:
     """
-    Train XGBoost classifier (walk-forward).
-
-    Logic:
-      - Features  = teknikal indicators sampai hari ini
-      - Target    = apakah return BESOK positif? (1 = naik, 0 = turun)
-      - Train     = semua data historis kecuali baris terakhir
-      - Predict   = baris terakhir (hari ini) → prob naik besok
-
-    Returns: (model, feature_names, signal_0_to_1)
+    Train XGBoost classifier per-asset (walk-forward).
+    [FIX-1] Menggunakan features tanpa MA200 agar tidak NaN.
+    [FIX-2] Dipanggil per-asset, bukan hanya BTC.
     """
     if not XGB_AVAILABLE:
         return None, None, 0.5
@@ -604,40 +611,38 @@ def train_xgb_signal(
         feat_df = build_ml_features(close, volume)
 
         # Target: return BESOK > 0
-        target  = (close.pct_change().shift(-1) > 0).astype(int)
-
+        target   = (close.pct_change().shift(-1) > 0).astype(int)
         combined = feat_df.copy()
         combined["__target__"] = target
         combined = combined.dropna()
 
         if len(combined) < min_train:
+            print(f"    [{asset_name}] XGB: data terlalu sedikit ({len(combined)} < {min_train}) — fallback")
             return None, None, 0.5
 
         feature_cols = [c for c in combined.columns if c != "__target__"]
         X = combined[feature_cols].values
         y = combined["__target__"].values
 
-        # Walk-forward: train on all but last row
         X_train, y_train = X[:-1], y[:-1]
         X_today          = X[-1:]
 
-        # Needs both classes in training set
         if len(set(y_train)) < 2:
             return None, None, 0.5
 
         model = XGBClassifier(
-            n_estimators    = 200,
-            max_depth       = 3,       # shallow — avoid overfit
-            learning_rate   = 0.05,
-            subsample       = 0.8,
-            colsample_bytree= 0.8,
-            min_child_weight= 5,       # regularization
-            gamma           = 0.1,
-            reg_alpha       = 0.1,
-            reg_lambda      = 1.0,
-            eval_metric     = "logloss",
-            random_state    = 42,
-            verbosity       = 0,
+            n_estimators     = 200,
+            max_depth        = 3,
+            learning_rate    = 0.05,
+            subsample        = 0.8,
+            colsample_bytree = 0.8,
+            min_child_weight = 5,
+            gamma            = 0.1,
+            reg_alpha        = 0.1,
+            reg_lambda       = 1.0,
+            eval_metric      = "logloss",
+            random_state     = 42,
+            verbosity        = 0,
         )
         model.fit(X_train, y_train)
 
@@ -647,7 +652,7 @@ def train_xgb_signal(
         return model, feature_cols, signal
 
     except Exception as e:
-        print(f"  ⚠️  XGBoost training error: {e}")
+        print(f"    [{asset_name}] XGBoost error: {e}")
         return None, None, 0.5
 
 
@@ -686,11 +691,17 @@ class SignalEngine:
         return data
 
     def get_onchain(self) -> dict:
+        """
+        [FIX-4] FNG sekarang disimpan sebagai 0-1 scale (raw/100),
+        tidak diinvert lagi. FNG tinggi = greed = bullish = nilai tinggi.
+        Konsisten dengan penggunaan di rule-based signal.
+        """
         signals = {}
         try:
             d = self._get(f"{self.FNG_API}?limit=1&format=json")
             if d and "data" in d:
-                signals["fng"] = round(1 - float(d["data"][0]["value"]) / 50, 3)
+                # [FIX-4] Dulu: 1 - fng/50 → sekarang: fng/100 (konsisten, tidak diinvert)
+                signals["fng"] = round(float(d["data"][0]["value"]) / 100, 3)
         except: pass
         try:
             df = yf.download("BTC-USD", period="30d", progress=False)
@@ -700,7 +711,7 @@ class SignalEngine:
             m10 = c.pct_change(10).iloc[-1]
             v20 = c.pct_change().rolling(20).std().iloc[-1] * np.sqrt(252)
             signals["funding_proxy"] = round(
-                float(np.clip(-((m5 + m10*.5)/(v20+1e-8))*.0003/.001, -1, 1)), 3)
+                float(np.clip(-((m5 + m10*.5) / (v20 + 1e-8)) * .0003 / .001, -1, 1)), 3)
         except: pass
         try:
             d = self._get(f"{self.MEMPOOL_API}/mining/hashrate/3m")
@@ -708,7 +719,7 @@ class SignalEngine:
                 hrs = [float(x["avgHashrate"]) for x in d["hashrates"][-30:]]
                 if len(hrs) >= 10:
                     signals["hashrate"] = round(
-                        float(np.clip((hrs[-1]-hrs[0])/(hrs[0]+1e-8)*5, -1, 1)), 3)
+                        float(np.clip((hrs[-1] - hrs[0]) / (hrs[0] + 1e-8) * 5, -1, 1)), 3)
         except: pass
         try:
             df = yf.download("BTC-USD", period="10d", progress=False)
@@ -717,135 +728,163 @@ class SignalEngine:
             h = df["High"].squeeze().iloc[-5:]
             l = df["Low"].squeeze().iloc[-5:]
             c = df["Close"].squeeze().iloc[-5:]
-            signals["taker_proxy"] = round(float(((c-o)/((h-l).clip(lower=1e-8))).mean()), 3)
+            signals["taker_proxy"] = round(float(((c - o) / ((h - l).clip(lower=1e-8))).mean()), 3)
         except: pass
         return signals
 
-    def get_ml_signal(self, price_data: dict) -> dict:
+    def _compute_rule_based(self, close: pd.Series, volume: pd.Series = None) -> float:
         """
-        ✅ UPGRADE: XGBoost classifier (walk-forward, train on history, predict today)
-        Fallback ke rule-based kalau:
-          - XGBoost tidak terinstall
-          - Data historis < 60 hari
-          - Training error
+        Rule-based signal untuk satu aset.
+        Dipakai sebagai fallback kalau XGBoost tidak tersedia,
+        dan sebagai 30% blend kalau XGBoost berhasil.
+        [FIX-4] FNG dibaca raw 0-1, tidak diinvert.
         """
-        btc = price_data.get("BTC-USD")
-        if btc is None: return {a: 0.5 for a in price_data}
-
-        c = btc["Close"].squeeze()
-        v = btc["Volume"].squeeze() if "Volume" in btc.columns else None
-
-        # ── Coba XGBoost dulu ─────────────────────────────────
-        xgb_signal = 0.5
-        xgb_success = False
-        feature_importances = {}
-
-        if XGB_AVAILABLE and len(c) >= 60:
-            model, feat_names, xgb_signal = train_xgb_signal(c, v, min_train=60)
-            if model is not None:
-                xgb_success = True
-                # Feature importance untuk logging
-                imp = dict(zip(feat_names, model.feature_importances_))
-                # Top 5 features
-                top5 = sorted(imp.items(), key=lambda x: -x[1])[:5]
-                feature_importances = dict(top5)
-
-        # ── Rule-based sebagai fallback / blend ───────────────
         try:
             scores = []
 
-            ma50  = c.rolling(50).mean().iloc[-1]
-            ma200 = c.rolling(200).mean().iloc[-1]
-            price = c.iloc[-1]
-            trend = (0.72 if price > ma200 and ma50 > ma200 else
-                     0.60 if price > ma200 else
-                     0.28 if price < ma200 and ma50 < ma200 else
-                     0.40 if price < ma200 else 0.5)
+            # Trend
+            ma50  = close.rolling(50).mean().iloc[-1]
+            ma100 = close.rolling(100).mean().iloc[-1]
+            price = close.iloc[-1]
+            trend = (0.72 if price > ma100 and ma50 > ma100 else
+                     0.60 if price > ma100 else
+                     0.28 if price < ma100 and ma50 < ma100 else
+                     0.40 if price < ma100 else 0.5)
             scores.append(("trend", trend, 0.30))
 
-            ret1  = float(c.pct_change(1).iloc[-1])
-            ret5  = float(c.pct_change(5).iloc[-1])
-            ret20 = float(c.pct_change(20).iloc[-1])
-            ema12 = c.ewm(span=12, adjust=False).mean()
-            ema26 = c.ewm(span=26, adjust=False).mean()
+            # Momentum
+            ret5  = float(close.pct_change(5).iloc[-1])
+            ret20 = float(close.pct_change(20).iloc[-1])
+            ema12 = close.ewm(span=12, adjust=False).mean()
+            ema26 = close.ewm(span=26, adjust=False).mean()
             macd  = ema12 - ema26
             sig9  = macd.ewm(span=9, adjust=False).mean()
             macd_norm = float(np.clip(
-                float((macd-sig9).iloc[-1])/(float((macd-sig9).rolling(30).std().iloc[-1])+1e-8),
-                -2, 2))
+                float((macd - sig9).iloc[-1]) /
+                (float((macd - sig9).rolling(30).std().iloc[-1]) + 1e-8), -2, 2))
             mom = float(np.clip(0.5 + (ret5*2 + ret20*1.5 + macd_norm*0.05)*0.15, 0.1, 0.9))
             scores.append(("momentum", mom, 0.25))
 
-            d    = c.diff()
+            # Mean reversion (RSI + BB)
+            d    = close.diff()
             gain = d.where(d > 0, 0).rolling(14).mean().iloc[-1]
             loss = (-d.where(d < 0, 0)).rolling(14).mean().iloc[-1]
             rsi  = float(100 - 100 / (1 + gain / (loss + 1e-8)))
-            ma20 = c.rolling(20).mean().iloc[-1]
-            sd20 = c.rolling(20).std().iloc[-1]
+            ma20 = close.rolling(20).mean().iloc[-1]
+            sd20 = close.rolling(20).std().iloc[-1]
             bb_b = float((price - (ma20 - 2*sd20)) / (4*sd20 + 1e-8))
             rsi_s = (0.75 if rsi < 30 else 0.60 if rsi < 45 else
                      0.25 if rsi > 70 else 0.40 if rsi > 55 else 0.5)
             bb_s  = float(np.clip(1 - bb_b, 0.15, 0.85))
             scores.append(("mean_rev", rsi_s*0.6 + bb_s*0.4, 0.20))
 
+            # Volume
             vol_score = 0.5
-            if v is not None:
+            if volume is not None:
                 try:
-                    obv       = (np.sign(c.diff()) * v).fillna(0).cumsum()
+                    ret1      = float(close.pct_change(1).iloc[-1])
+                    obv       = (np.sign(close.diff()) * volume).fillna(0).cumsum()
                     obv_trend = 1 if obv.iloc[-1] > obv.rolling(20).mean().iloc[-1] else 0
-                    vol_spike = float(v.iloc[-1] / (v.rolling(20).mean().iloc[-1] + 1e-8))
+                    vol_spike = float(volume.iloc[-1] / (volume.rolling(20).mean().iloc[-1] + 1e-8))
                     price_dir = 1 if ret1 > 0 else -1
                     vol_score = float(np.clip(
-                        0.5 + obv_trend*0.1 + price_dir*min(vol_spike,3)/3*0.15, 0.2, 0.8))
+                        0.5 + obv_trend*0.1 + price_dir*min(vol_spike, 3)/3*0.15, 0.2, 0.8))
                 except: pass
             scores.append(("volume", vol_score, 0.15))
 
+            # On-chain (FNG) — [FIX-4] raw 0-1, tidak diinvert
             oc_score = 0.5
             try:
                 d2 = self._get(f"{self.FNG_API}?limit=1&format=json")
                 if d2 and "data" in d2:
                     fng_val  = float(d2["data"][0]["value"])
-                    oc_score = float(np.clip(fng_val/100, 0.1, 0.9))
-                    if fng_val < 25:   oc_score = 0.70
-                    elif fng_val > 75: oc_score = 0.30
+                    # [FIX-4] Konsisten: FNG tinggi = greed = sedikit bearish contrarian
+                    # Tapi untuk trend-following: FNG tinggi = momentum = bullish
+                    # Pakai raw 0-1 sebagai momentum indicator
+                    oc_score = float(np.clip(fng_val / 100, 0.1, 0.9))
+                    if fng_val < 25:   oc_score = 0.70   # extreme fear = buy signal
+                    elif fng_val > 75: oc_score = 0.30   # extreme greed = caution
             except: pass
             scores.append(("onchain", oc_score, 0.10))
 
-            total_w    = sum(w for _, _, w in scores)
-            rule_signal = float(np.clip(sum(s*w for _, s, w in scores)/total_w, 0.1, 0.9))
+            total_w = sum(w for _, _, w in scores)
+            return float(np.clip(sum(s*w for _, s, w in scores) / total_w, 0.1, 0.9))
 
         except Exception as e:
-            print(f"  ⚠️  Rule-based signal error: {e}")
-            rule_signal = 0.5
+            print(f"    Rule-based error: {e}")
+            return 0.5
 
-        # ── Blend XGBoost + Rule-based ────────────────────────
-        # Kalau XGB berhasil: 70% XGB + 30% rule-based
-        # Kalau XGB gagal:    100% rule-based (fallback)
-        if xgb_success:
-            signal = float(np.clip(0.70 * xgb_signal + 0.30 * rule_signal, 0.1, 0.9))
-            print(f"  🤖 XGBoost signal : {xgb_signal:.3f}")
-            print(f"  📐 Rule-based     : {rule_signal:.3f}")
-            print(f"  ⚡ Blended (70/30) : {signal:.3f}")
-            if feature_importances:
-                print(f"  📊 Top features:")
-                for feat, imp in feature_importances.items():
-                    bar = "█" * int(imp * 100)
-                    print(f"    {feat:<20}: {imp:.3f}  {bar}")
-        else:
-            signal = rule_signal
-            mode   = "fallback rule-based" if XGB_AVAILABLE else "rule-based (XGB not installed)"
-            print(f"  Signal breakdown ({mode}):")
-            for name, s, w in scores:
-                print(f"    {name:<12}: {s:.3f} (w={w:.0%})  {'█'*int(s*20)}")
+    def get_ml_signal(self, price_data: dict) -> dict:
+        """
+        [FIX-2] Per-asset XGBoost signal.
+        Tiap aset (BTC, ETH, SOL, BNB, ADA, XRP) train model sendiri
+        dengan data harga masing-masing. Tidak lagi broadcast sinyal BTC ke semua.
 
-        print(f"  → Final: {signal:.3f} | "
-              f"{'🟢 BULLISH' if signal>=0.65 else '🔴 BEARISH' if signal<=0.35 else '🟡 NEUTRAL'}")
+        Fallback per-asset ke rule-based kalau:
+          - XGBoost tidak terinstall
+          - Data < 60 hari setelah dropna
+          - Training error
+        """
+        print(f"  🧠 Computing per-asset signals...")
+        signals_out = {}
 
-        return {a: signal for a in price_data}
+        # Hitung rule-based BTC dulu untuk blending reference
+        btc_data = price_data.get("BTC-USD")
+        btc_rule = 0.5
+        if btc_data is not None:
+            btc_close = btc_data["Close"].squeeze()
+            btc_vol   = btc_data["Volume"].squeeze() if "Volume" in btc_data.columns else None
+            btc_rule  = self._compute_rule_based(btc_close, btc_vol)
+
+        for asset, a_data in price_data.items():
+            try:
+                a_close = a_data["Close"].squeeze()
+                a_vol   = a_data["Volume"].squeeze() if "Volume" in a_data.columns else None
+
+                # Rule-based per asset (pakai data harga aset sendiri)
+                rule_sig = self._compute_rule_based(a_close, a_vol)
+
+                # XGBoost per asset
+                xgb_success = False
+                xgb_signal  = 0.5
+
+                if XGB_AVAILABLE and len(a_close) >= 60:
+                    model, feat_names, xgb_signal = train_xgb_signal(
+                        a_close, a_vol, min_train=60, asset_name=asset.replace("-USD", "")
+                    )
+                    if model is not None:
+                        xgb_success = True
+                        # Print top features hanya untuk BTC (supaya tidak terlalu verbose)
+                        if asset == "BTC-USD" and feat_names is not None:
+                            imp  = dict(zip(feat_names, model.feature_importances_))
+                            top5 = sorted(imp.items(), key=lambda x: -x[1])[:5]
+                            print(f"  📊 BTC Top features:")
+                            for feat, imp_val in top5:
+                                bar = "█" * int(imp_val * 100)
+                                print(f"    {feat:<22}: {imp_val:.3f}  {bar}")
+
+                # Blend: 70% XGB + 30% rule-based (atau 100% rule-based kalau XGB gagal)
+                if xgb_success:
+                    final = float(np.clip(0.70 * xgb_signal + 0.30 * rule_sig, 0.1, 0.9))
+                    mode  = f"XGB {xgb_signal:.3f} + rule {rule_sig:.3f} → {final:.3f}"
+                else:
+                    final = rule_sig
+                    mode  = f"rule-based → {final:.3f}"
+
+                signals_out[asset] = final
+                label = "🟢 BULLISH" if final >= 0.65 else "🔴 BEARISH" if final <= 0.35 else "🟡 NEUTRAL"
+                print(f"  {asset.replace('-USD',''):<6}: {mode}  {label}")
+
+            except Exception as e:
+                print(f"  ⚠️  Signal error for {asset}: {e}")
+                signals_out[asset] = 0.5
+
+        return signals_out
 
 
 # ============================================================
 # PORTFOLIO ENGINE
+# [FIX-3] Tiered slippage per-asset di costs()
 # ============================================================
 class PortfolioEngine:
     def __init__(self, cfg: Config):
@@ -870,33 +909,44 @@ class PortfolioEngine:
             index=cov.columns
         )
         w_erc = (w_erc.clip(self.cfg.MIN_POSITION, self.cfg.MAX_POSITION)
-                       .pipe(lambda x: x/x.sum()))
+                      .pipe(lambda x: x/x.sum()))
 
         ew    = 1/n
-        w_sig = (ew + (sig-0.5)*ew*1.5).clip(self.cfg.MIN_POSITION, self.cfg.MAX_POSITION)
+        w_sig = (ew + (sig - 0.5)*ew*1.5).clip(self.cfg.MIN_POSITION, self.cfg.MAX_POSITION)
         w_sig /= w_sig.sum()
 
-        alpha = 0.15 if (sig-0.5).abs().mean() >= 0.05 else 0.0
+        alpha = 0.15 if (sig - 0.5).abs().mean() >= 0.05 else 0.0
         w     = (alpha*w_sig + (1-alpha)*w_erc)
         return w.clip(self.cfg.MIN_POSITION, self.cfg.MAX_POSITION).pipe(lambda x: x/x.sum())
 
     def vol_target(self, weights: pd.Series, recent_ret: pd.Series) -> pd.Series:
         vol   = recent_ret.tail(self.cfg.VOL_LOOKBACK).std() * np.sqrt(252)
-        scale = min(self.cfg.BASE_TARGET_VOL / (vol+1e-8), self.cfg.MAX_LEVERAGE)
+        scale = min(self.cfg.BASE_TARGET_VOL / (vol + 1e-8), self.cfg.MAX_LEVERAGE)
         w     = (weights * scale).clip(0, self.cfg.MAX_POSITION)
         return w/w.sum() if w.sum() > 0 else w
 
     def costs(self, old_w: pd.Series, new_w: pd.Series, pv: float) -> float:
-        to  = (new_w-old_w).abs().sum()/2
-        bps = self.cfg.TOTAL_COST_BPS + self.cfg.SLIPPAGE_BPS + self.cfg.MARKET_IMPACT_BPS
-        return pv * to * (bps/10000)
+        """
+        [FIX-3] Tiered slippage per-asset.
+        BTC: 7 bps, ETH: 10 bps, SOL: 15 bps, XRP: 25 bps, ADA: 35 bps.
+        Lebih realistis dibanding flat 15 bps untuk semua aset.
+        """
+        total_cost = 0.0
+        for asset in old_w.index:
+            turnover = abs(float(new_w.get(asset, 0)) - float(old_w.get(asset, 0))) / 2
+            if turnover < 1e-6:
+                continue
+            slip_bps  = SLIPPAGE_BPS_PER_ASSET.get(asset, self.cfg.SLIPPAGE_BPS)
+            total_bps = self.cfg.TOTAL_COST_BPS + slip_bps + self.cfg.MARKET_IMPACT_BPS
+            total_cost += pv * turnover * (total_bps / 10_000)
+        return total_cost
 
     def check_drift(self, current_w: pd.Series, target_w: pd.Series) -> Tuple[float, bool]:
-        drift = (current_w-target_w).abs().max()
+        drift = (current_w - target_w).abs().max()
         return float(drift), drift > self.cfg.DRIFT_THRESHOLD
 
     def check_turnover(self, old_w: pd.Series, new_w: pd.Series) -> float:
-        return float((new_w-old_w).abs().sum()/2)
+        return float((new_w - old_w).abs().sum() / 2)
 
 
 # ============================================================
@@ -914,35 +964,33 @@ def run_backtest(cfg: Config, n_days: int = 90):
     for a in cfg.ASSETS[1:]:
         if a in prices: idx = idx.intersection(prices[a].index)
 
-    rets    = {}
+    rets = {}
     for asset, df in prices.items():
         c = df["Close"].squeeze().reindex(idx)
         rets[asset] = c.pct_change().fillna(0)
-    rets_df = pd.DataFrame(rets).tail(n_days+30)
+    rets_df = pd.DataFrame(rets).tail(n_days + 30)
 
-    pv      = cfg.INITIAL_CAPITAL
-    weights = pd.Series(1/len(cfg.ASSETS), index=cfg.ASSETS)
-    pv_list = [pv]
-    ret_list= []
+    pv       = cfg.INITIAL_CAPITAL
+    weights  = pd.Series(1/len(cfg.ASSETS), index=cfg.ASSETS)
+    pv_list  = [pv]
+    ret_list = []
 
     for i in range(30, len(rets_df) - 1):
-        # ✅ FIX look-ahead bias:
-        # Signal dibuat pakai data sampai hari i (hari ini)
-        # Eksekusi besok (i+1) — capture return hari i+1
-        day_rets   = rets_df.iloc[:i+1]    # data sampai hari ini (untuk signal)
-        next_ret   = rets_df.iloc[i+1]     # return BESOK (yang di-capture setelah eksekusi)
+        day_rets = rets_df.iloc[:i+1]
+        next_ret = rets_df.iloc[i+1]
 
         try:
-            c      = prices["BTC-USD"]["Close"].squeeze().reindex(idx).iloc[max(0,i-120):i+1]
-            ma200  = c.rolling(200).mean().iloc[-1] if len(c)>=200 else c.mean()
-            ma50   = c.rolling(50).mean().iloc[-1]  if len(c)>=50  else c.mean()
+            c      = prices["BTC-USD"]["Close"].squeeze().reindex(idx).iloc[max(0, i-150):i+1]
+            ma50   = c.rolling(50).mean().iloc[-1]  if len(c) >= 50  else c.mean()
+            ma100  = c.rolling(100).mean().iloc[-1] if len(c) >= 100 else c.mean()
             price  = float(c.iloc[-1])
-            signal = 0.65 if price>ma200 and ma50>ma200 else 0.35 if price<ma200 else 0.5
-        except: signal = 0.5
+            signal = 0.65 if price > ma100 and ma50 > ma100 else 0.35 if price < ma100 else 0.5
+        except:
+            signal = 0.5
 
         signals  = {a: signal for a in cfg.ASSETS}
         tgt      = port.compute_weights(day_rets, signals)
-        tgt      = port.vol_target(tgt, (day_rets*weights).sum(axis=1))
+        tgt      = port.vol_target(tgt, (day_rets * weights).sum(axis=1))
         drift, needs_rebal = port.check_drift(weights, tgt)
         turnover = port.check_turnover(weights, tgt)
 
@@ -952,23 +1000,24 @@ def run_backtest(cfg: Config, n_days: int = 90):
         else:
             c = 0.0
 
-        dr = sum(weights.get(a,0)*float(next_ret.get(a,0)) for a in cfg.ASSETS)
+        dr = sum(weights.get(a, 0) * float(next_ret.get(a, 0)) for a in cfg.ASSETS)
         pv += pv*dr - c
         pv_list.append(pv); ret_list.append(dr)
 
     ret_s   = pd.Series(ret_list)
     equity  = pd.Series(pv_list)
-    tot_ret = equity.iloc[-1]/cfg.INITIAL_CAPITAL - 1
-    ann_ret = (1+tot_ret)**(252/len(ret_s)) - 1
-    ann_vol = ret_s.std()*np.sqrt(252)
-    sharpe  = ann_ret/(ann_vol+1e-8)
-    max_dd  = float((equity/equity.expanding().max()-1).min())
+    tot_ret = equity.iloc[-1] / cfg.INITIAL_CAPITAL - 1
+    ann_ret = (1 + tot_ret) ** (252/len(ret_s)) - 1
+    ann_vol = ret_s.std() * np.sqrt(252)
+    sharpe  = ann_ret / (ann_vol + 1e-8)
+    max_dd  = float((equity / equity.expanding().max() - 1).min())
 
-    bm     = compute_benchmarks(rets_df.iloc[30:], cfg.INITIAL_CAPITAL)
-    btc_r  = float(bm["btc_hodl"].iloc[-1]/cfg.INITIAL_CAPITAL - 1)
-    ew_r   = float(bm["equal_weight"].iloc[-1]/cfg.INITIAL_CAPITAL - 1)
-    mc_r   = float(bm["marketcap_w"].iloc[-1]/cfg.INITIAL_CAPITAL - 1)
-    btc_s  = float(rets_df["BTC-USD"].iloc[30:].mean()/(rets_df["BTC-USD"].iloc[30:].std()+1e-8)*np.sqrt(252))
+    bm    = compute_benchmarks(rets_df.iloc[30:], cfg.INITIAL_CAPITAL)
+    btc_r = float(bm["btc_hodl"].iloc[-1] / cfg.INITIAL_CAPITAL - 1)
+    ew_r  = float(bm["equal_weight"].iloc[-1] / cfg.INITIAL_CAPITAL - 1)
+    mc_r  = float(bm["marketcap_w"].iloc[-1] / cfg.INITIAL_CAPITAL - 1)
+    btc_s = float(rets_df["BTC-USD"].iloc[30:].mean() /
+                  (rets_df["BTC-USD"].iloc[30:].std() + 1e-8) * np.sqrt(252))
 
     print(f"\n  📊 Backtest Results ({len(ret_s)} hari)")
     print(f"  {'─'*54}")
@@ -1015,7 +1064,7 @@ class PaperTrader:
             if not df.empty:
                 last = df.iloc[-1]
                 for a in self.cfg.ASSETS:
-                    col = f"weight_{a.replace('-','_')}"
+                    col = f"weight_{a.replace('-', '_')}"
                     if col in last.index: self.weights[a] = float(last[col])
                 print(f"  📂 {len(df)} historical trades")
 
@@ -1050,7 +1099,7 @@ class PaperTrader:
         onchain = self.sig_engine.get_onchain()
         for k, v in onchain.items(): print(f"  {k:<18}: {v}")
 
-        print("\n🧠 ML signal (ensemble)...")
+        print("\n🧠 ML signal (per-asset)...")
         ml_sig  = self.sig_engine.get_ml_signal(price_data)
         btc_sig = ml_sig.get("BTC-USD", 0.5)
 
@@ -1058,14 +1107,13 @@ class PaperTrader:
         tgt_raw      = self.port_engine.compute_weights(rets_df, ml_sig)
         drift, needs_drift_rebal = self.port_engine.check_drift(self.weights, tgt_raw)
         turnover     = self.port_engine.check_turnover(self.weights, tgt_raw)
-        strong_signal= (btc_sig >= self.cfg.SIGNAL_THRESHOLD or
-                        btc_sig <= (1 - self.cfg.SIGNAL_THRESHOLD))
+        strong_signal = (btc_sig >= self.cfg.SIGNAL_THRESHOLD or
+                         btc_sig <= (1 - self.cfg.SIGNAL_THRESHOLD))
         can_rebal    = should_rebalance_session(self.cfg)
 
         rebal  = False
         reason = []
 
-        # ✅ UPGRADE: Monday rebalance hanya kalau turnover > MIN_TURNOVER_REBAL
         if is_monday and turnover > self.cfg.MIN_TURNOVER_REBAL:
             rebal = True
             reason.append(f"Weekly (turnover {turnover:.1%})")
@@ -1075,6 +1123,7 @@ class PaperTrader:
         if needs_drift_rebal and can_rebal:
             rebal = True
             reason.append(f"Drift {drift:.1%} > {self.cfg.DRIFT_THRESHOLD:.0%}")
+
         if strong_signal and in_session:
             rebal = True
             reason.append(f"Signal kuat ({btc_sig:.2f})")
@@ -1099,10 +1148,7 @@ class PaperTrader:
             arr = "↑" if chg > .02 else "↓" if chg < -.02 else "→"
             print(f"  {a:<12}{cur:>9.1%}{t:>9.1%}{chg:>+9.1%} {arr}")
 
-        # ✅ FIX look-ahead bias:
-        # iloc[-1] = return hari INI (belum selesai saat bot jalan jam 14/19 WIB)
-        # iloc[-2] = return hari KEMARIN (sudah closed, inilah yang realistis)
-        # Logika: signal dibuat kemarin → eksekusi open hari ini → capture return kemarin
+        # P&L pakai return kemarin (look-ahead bias fix)
         dr = sum(
             self.weights.get(a, 0) * float(returns[a].iloc[-2])
             for a in self.cfg.ASSETS
@@ -1141,8 +1187,8 @@ class PaperTrader:
             "session": session,
         }
         for a in self.cfg.ASSETS:
-            row[f"weight_{a.replace('-','_')}"] = float(w.get(a, 0))
-            row[f"price_{a.replace('-','_')}"]  = float(p.get(a, 0))
+            row[f"weight_{a.replace('-', '_')}"] = float(w.get(a, 0))
+            row[f"price_{a.replace('-', '_')}"]  = float(p.get(a, 0))
         df = pd.DataFrame([row]).set_index("date")
         if self.trades_f.exists():
             old = pd.read_csv(self.trades_f, index_col=0)
@@ -1163,9 +1209,9 @@ class PaperTrader:
 
     def _log_sig(self, sig, oc, px):
         row = {"date": today_wib()}
-        row.update({f"ml_{k.replace('-','_')}": v for k, v in sig.items()})
+        row.update({f"ml_{k.replace('-', '_')}": v for k, v in sig.items()})
         row.update({f"oc_{k}": v for k, v in oc.items()})
-        row.update({f"px_{k.replace('-','_')}": v for k, v in px.items()})
+        row.update({f"px_{k.replace('-', '_')}": v for k, v in px.items()})
         df = pd.DataFrame([row]).set_index("date")
         if self.sig_f.exists():
             df = pd.concat([pd.read_csv(self.sig_f, index_col=0), df])
@@ -1196,9 +1242,8 @@ class PaperTrader:
         ar  = eq.iloc[-1] ** (252/n) - 1
         av  = ret.std() * np.sqrt(252)
         sh  = float(ar/av) if (av > 0 and n >= 30) else 0.0
-        md  = float((eq/eq.expanding().max()-1).min())
+        md  = float((eq / eq.expanding().max() - 1).min())
 
-        # ✅ UPGRADE: IR guard — hanya hitung kalau n >= 30
         ir = None
         if self.sig_f.exists() and n >= 30:
             sdf = pd.read_csv(self.sig_f, index_col=0, parse_dates=True)
@@ -1277,7 +1322,11 @@ class PaperTrader:
 # MAIN
 # ============================================================
 def run_paper_trade():
-    print(f"\n🚀 Starting paper trade: {ts_wib()}")
+    print(f"\n🚀 Starting paper trade v2: {ts_wib()}")
+    print("  [FIX-1] HISTORY_DAYS=300, no MA200 in features")
+    print("  [FIX-2] Per-asset XGBoost signal")
+    print("  [FIX-3] Tiered slippage per asset")
+    print("  [FIX-4] FNG standardized 0-1 scale")
     cfg    = Config()
     trader = PaperTrader(cfg)
 
