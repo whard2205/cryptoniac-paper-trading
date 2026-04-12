@@ -30,6 +30,16 @@ Fixes & Improvements:
   ✅ [FIX-2] Per-asset XGBoost signal — tiap aset train model sendiri, bukan broadcast BTC
   ✅ [FIX-3] Tiered slippage per-asset — BTC 7bps vs ADA 35bps (spread-aware)
   ✅ [FIX-4] FNG standardized 0-1 scale di get_onchain() — tidak diinvert lagi
+
+  === v2.1 FIXES (Telegram + Quant) ===
+  ✅ [FIX-TELE] Hapus karakter '<' di semua label Telegram HTML — penyebab parse error
+  ✅ [FIX-TELE] Ann Return disembunyikan jika < 30 hari (misleading pada early days)
+  ✅ [FIX-TELE] Signal label diperjelas: 0.33 = BEARISH bukan "Signal kuat" ambigu
+  ✅ [QUANT] Sortino ratio ditambah ke metrics & dashboard
+  ✅ [QUANT] Calmar ratio ditambah ke metrics & dashboard
+  ✅ [QUANT] IR vs EqWeight ditambah sebagai secondary benchmark
+  ✅ [QUANT] Win rate 30d & streak ditambah ke daily alert
+  ✅ [QUANT] Rebalance label diperjelas: arah sinyal + level (BULLISH/BEARISH/NEUTRAL)
 """
 
 # ============================================================
@@ -44,7 +54,6 @@ if "--reset" in sys.argv:
     sys.exit(0)
 
 RUN_BACKTEST = "--backtest" in sys.argv
-
 
 # ============================================================
 # IMPORTS
@@ -82,7 +91,6 @@ def today_wib() -> str:     return now_wib().strftime("%Y-%m-%d")
 def ts_wib() -> str:        return now_wib().strftime("%Y-%m-%d %H:%M WIB")
 def hour_wib() -> int:      return now_wib().hour
 
-
 # ============================================================
 # JSON FIX — numpy types
 # ============================================================
@@ -97,12 +105,59 @@ class _SafeEncoder(_json.JSONEncoder):
         return super().default(obj)
 
 _orig_dump = _json.dump
+
 def _safe_dump(obj, fp, **kwargs):
     kwargs.setdefault("cls", _SafeEncoder)
     return _orig_dump(obj, fp, **kwargs)
+
 _json.dump = _safe_dump
 print("✅ JSON fix applied")
 
+# ============================================================
+# [FIX-TELE] SAFE LABEL HELPERS
+# Semua label Telegram TIDAK boleh pakai karakter < > langsung
+# di dalam string, karena parse_mode=HTML akan error.
+# Gunakan helper ini untuk semua label numerik bersyarat.
+# ============================================================
+
+def sharpe_label(sharpe: float, days: int) -> str:
+    """
+    [FIX-TELE] Dulu: 'N/A (<30d)' → Telegram error karena '<' dianggap HTML tag.
+    Sekarang: 'N/A (min 30d)' — plain text, aman untuk HTML mode.
+    """
+    if days < 30:
+        return "N/A (min 30d)"
+    return f"{sharpe:.2f}"
+
+def ir_label(ir: Optional[float], days: int) -> str:
+    """[FIX-TELE] Same fix untuk IR label."""
+    if ir is None or days < 30:
+        return "N/A (min 30d)"
+    return f"{ir:.2f}"
+
+def ann_return_label(ann_ret: float, days: int) -> str:
+    """
+    [FIX-QUANT] Ann return pada 14 hari = 89% itu statistik noise murni.
+    Sembunyikan sampai >= 30 hari agar tidak misleading.
+    """
+    if days < 30:
+        return "N/A (min 30d)"
+    return f"{ann_ret:+.2%}"
+
+def signal_direction_label(sig: float) -> str:
+    """
+    [FIX-QUANT] Label lebih informatif dengan nilai numerik.
+    0.33 = BEARISH — sebelumnya label 'Signal kuat' ambigu.
+    """
+    if sig >= 0.65:   return f"🟢 BULLISH ({sig:.2f})"
+    elif sig <= 0.35: return f"🔴 BEARISH ({sig:.2f})"
+    else:             return f"🟡 NEUTRAL ({sig:.2f})"
+
+def rebal_direction(sig: float) -> str:
+    """Label arah rebalancing berdasarkan sinyal agregat."""
+    if sig >= 0.65:   return "Risk-On ↑"
+    elif sig <= 0.35: return "Risk-Off ↓"
+    else:             return "Neutral →"
 
 # ============================================================
 # TELEGRAM
@@ -110,7 +165,6 @@ print("✅ JSON fix applied")
 # ============================================================
 TELEGRAM_TOKEN   = "8321441900:AAGWqBFO1KQ0xOT0gzqNUxxYhMIw8PWMpkY"
 TELEGRAM_CHAT_ID = "1034074437"
-
 
 def send_telegram(message: str, parse_mode: str = "HTML") -> bool:
     try:
@@ -123,12 +177,23 @@ def send_telegram(message: str, parse_mode: str = "HTML") -> bool:
         data = r.json()
         if not data.get("ok"):
             print(f"  ⚠️  Telegram error: {data.get('description')}")
+            # [FIX-TELE] Fallback: kirim ulang tanpa parse_mode kalau HTML gagal
+            if parse_mode == "HTML":
+                print("  🔄 Retrying without parse_mode...")
+                r2 = requests.post(
+                    f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
+                    data={"chat_id": TELEGRAM_CHAT_ID, "text": message},
+                    timeout=10
+                )
+                d2 = r2.json()
+                if d2.get("ok"):
+                    print("  ✅ Sent via plain text fallback")
+                    return True
             return False
         return True
     except Exception as e:
         print(f"  ⚠️  Telegram error: {e}")
         return False
-
 
 def send_telegram_photo(img_bytes: bytes, caption: str = "") -> bool:
     try:
@@ -147,7 +212,6 @@ def send_telegram_photo(img_bytes: bytes, caption: str = "") -> bool:
         print(f"  ⚠️  Telegram photo error: {e}")
         return False
 
-
 # ============================================================
 # [FIX-3] TIERED SLIPPAGE PER ASSET
 # Spread BTC sangat berbeda dengan ADA/XRP di kondisi volatil
@@ -160,7 +224,6 @@ SLIPPAGE_BPS_PER_ASSET = {
     "XRP-USD": 25,
     "ADA-USD": 35,
 }
-
 
 # ============================================================
 # BENCHMARK ENGINE
@@ -198,11 +261,62 @@ def compute_benchmarks(rets_df: pd.DataFrame, initial_capital: float) -> dict:
         "mc_ret":       mc_ret,
     }
 
+# ============================================================
+# [QUANT] ADDITIONAL RISK METRICS
+# Sortino, Calmar, Win Rate, Streak
+# ============================================================
+
+def sortino_ratio(returns: pd.Series, ann_factor: int = 252) -> float:
+    """Sortino: hanya downside deviation, lebih relevan untuk fat-tail crypto."""
+    ann_ret = float((1 + returns).prod() ** (ann_factor / len(returns)) - 1)
+    downside = returns[returns < 0].std() * np.sqrt(ann_factor)
+    if downside < 1e-8:
+        return 0.0
+    return float(ann_ret / downside)
+
+def calmar_ratio(returns: pd.Series, ann_factor: int = 252) -> float:
+    """Calmar: ann return / max drawdown. Metric favorit fund manager."""
+    eq  = (1 + returns).cumprod()
+    mdd = float((eq / eq.expanding().max() - 1).min())
+    if abs(mdd) < 1e-8:
+        return 0.0
+    ann_ret = float(eq.iloc[-1] ** (ann_factor / len(returns)) - 1)
+    return float(ann_ret / abs(mdd))
+
+def win_stats(returns: pd.Series) -> dict:
+    """Win rate, avg win, avg loss, profit factor."""
+    wins   = returns[returns > 0]
+    losses = returns[returns < 0]
+    avg_w  = float(wins.mean())  if len(wins)   > 0 else 0.0
+    avg_l  = float(losses.mean()) if len(losses) > 0 else 0.0
+    pf     = abs(avg_w / avg_l) if abs(avg_l) > 1e-8 else float("inf")
+    # Current streak
+    streak = 0
+    if len(returns) > 0:
+        last_sign = 1 if returns.iloc[-1] > 0 else -1
+        for r in reversed(returns.values):
+            if (r > 0 and last_sign == 1) or (r < 0 and last_sign == -1):
+                streak += 1
+            else:
+                break
+        streak *= last_sign  # positif = winning streak, negatif = losing streak
+    return {
+        "win_rate":   float((returns > 0).mean()),
+        "avg_win":    avg_w,
+        "avg_loss":   avg_l,
+        "profit_factor": pf,
+        "streak":     streak,
+    }
+
+# ============================================================
+# CHART BUILDER
+# ============================================================
 
 def build_weekly_chart(pnl_path: Path, trades_path: Path, sig_path: Path, cfg) -> Optional[bytes]:
     try:
         if not pnl_path.exists():
             return None
+
         df = pd.read_csv(pnl_path, index_col=0, parse_dates=True)
         if len(df) < 2:
             return None
@@ -320,16 +434,17 @@ def build_weekly_chart(pnl_path: Path, trades_path: Path, sig_path: Path, cfg) -
                         at.set_color(DARK); at.set_fontsize(7); at.set_fontweight("bold")
                     ax3.set_title("Current Allocation", color=WHITE, fontsize=9, fontweight="bold")
 
-        n      = len(df)
-        ret_s  = df["daily_return"]
-        eq_s   = (1 + ret_s).cumprod()
-        ar     = eq_s.iloc[-1] ** (252 / n) - 1
-        av     = ret_s.std() * np.sqrt(252)
-        sharpe = float(ar / av) if (av > 0 and n >= 30) else 0.0
-        sharpe_label = f"Sharpe: {sharpe:.2f}" if n >= 30 else "Sharpe: N/A (<30d)"
+        n   = len(df)
+        ret_s   = df["daily_return"]
+        eq_s    = (1 + ret_s).cumprod()
+        ar      = eq_s.iloc[-1] ** (252 / n) - 1
+        av      = ret_s.std() * np.sqrt(252)
+        sh      = float(ar / av) if (av > 0 and n >= 30) else 0.0
+        # [FIX-TELE] Chart footer: "<30d" aman di PNG (bukan HTML), tapi tetap ganti untuk konsistensi
+        sh_footer = f"Sharpe: {sh:.2f}" if n >= 30 else "Sharpe: N/A (min 30d)"
 
         fig.text(0.5, 0.02,
-                 f"Cryptoniac.id | Day {n}/90 | {sharpe_label} | {ts_wib()}",
+                 f"Cryptoniac.id | Day {n}/90 | {sh_footer} | {ts_wib()}",
                  ha="center", color=GRAY, fontsize=8)
 
         buf = io.BytesIO()
@@ -342,28 +457,54 @@ def build_weekly_chart(pnl_path: Path, trades_path: Path, sig_path: Path, cfg) -
         print(f"  ⚠️  Chart error: {e}")
         return None
 
+# ============================================================
+# [QUANT] IMPROVED DAILY ALERT
+# Fix semua label HTML + tambah Sortino, Calmar, Win Stats
+# ============================================================
 
 def send_daily_alert(result: dict, metrics: dict, cfg, pnl_path, trades_path, sig_path):
     pv      = result.get("portfolio_value", 0)
     dr      = result.get("daily_return", 0)
     costs   = result.get("costs", 0)
-    sig     = result.get("signals", {}).get("BTC-USD", 0.5)
+    sig_map = result.get("signals", {})
+    btc_sig = sig_map.get("BTC-USD", 0.5)
     days    = metrics.get("days_traded", 0)
     tot_ret = pv / cfg.INITIAL_CAPITAL - 1
     sharpe  = metrics.get("sharpe", 0)
+    sortino = metrics.get("sortino", 0)
+    calmar  = metrics.get("calmar", 0)
     max_dd  = metrics.get("max_drawdown", 0)
     glc     = metrics.get("go_live_check", {})
     session = result.get("session", "—")
+    ws      = metrics.get("win_stats", {})
 
-    sig_str      = ("🟢 BULLISH" if sig >= 0.65 else "🔴 BEARISH" if sig <= 0.35 else "🟡 NEUTRAL")
     weights      = result.get("weights", {})
     top_w        = "\n".join(
         f"  {a.replace('-USD','')}: {v:.1%}"
         for a, v in sorted(weights.items(), key=lambda x: -x[1])[:3]
     )
     rebal_reason = result.get("rebal_reason", "—")
-    sharpe_label = "N/A (<30d)" if days < 30 else f"{sharpe:.2f}"
 
+    # [FIX-TELE] Semua label pakai helper — tidak ada karakter '<' langsung
+    sh_lbl  = sharpe_label(sharpe, days)
+    ir_val  = metrics.get("ir_vs_btc")
+    ir_lbl  = ir_label(ir_val, days)
+    ar_lbl  = ann_return_label(metrics.get("ann_return", 0), days)
+    sig_lbl = signal_direction_label(btc_sig)
+    rdir    = rebal_direction(btc_sig)
+
+    # Sortino & Calmar label — sembunyikan jika data belum cukup
+    sortino_lbl = f"{sortino:.2f}" if days >= 30 else "N/A (min 30d)"
+    calmar_lbl  = f"{calmar:.2f}"  if days >= 30 else "N/A (min 30d)"
+
+    # Win stats
+    wr        = ws.get("win_rate", 0)
+    streak    = ws.get("streak", 0)
+    streak_lbl = (f"{streak}W 🔥" if streak > 0 else f"{abs(streak)}L ❄️") if streak != 0 else "—"
+    pf        = ws.get("profit_factor", 0)
+    pf_lbl    = f"{pf:.2f}" if pf != float("inf") else "∞"
+
+    # Benchmark
     bm_line = ""
     try:
         if sig_path.exists():
@@ -377,54 +518,73 @@ def send_daily_alert(result: dict, metrics: dict, cfg, pnl_path, trades_path, si
                 btc_bm  = float(bm["btc_hodl"].iloc[-1] / cfg.INITIAL_CAPITAL - 1)
                 ew_bm   = float(bm["equal_weight"].iloc[-1] / cfg.INITIAL_CAPITAL - 1)
                 mc_bm   = float(bm["marketcap_w"].iloc[-1] / cfg.INITIAL_CAPITAL - 1)
-                alpha   = tot_ret - btc_bm
+                alpha_btc = tot_ret - btc_bm
+                alpha_ew  = tot_ret - ew_bm
                 bm_line = (
                     f"\n📊 vs Benchmark:\n"
                     f"  Strategy:  {tot_ret:+.2%}\n"
                     f"  BTC HODL:  {btc_bm:+.2%}\n"
                     f"  EqWeight:  {ew_bm:+.2%}\n"
                     f"  MktCap:    {mc_bm:+.2%}\n"
-                    f"  Alpha:     {alpha:+.2%} {'✅' if alpha > 0 else '⚠️'}\n"
+                    f"  Alpha/BTC: {alpha_btc:+.2%} {'✅' if alpha_btc > 0 else '⚠️'}\n"
+                    f"  Alpha/EqW: {alpha_ew:+.2%} {'✅' if alpha_ew > 0 else '⚠️'}\n"
                 )
     except Exception as e:
         print(f"  ⚠️  Benchmark calc error: {e}")
 
-    send_telegram(
+    # [FIX-TELE] Pesan utama — BEBAS karakter '<' '>'
+    ok = send_telegram(
         f"📊 <b>PAPER TRADE UPDATE</b>\n"
-        f"Cryptoniac.id | Day {days}/90\n"
+        f"Cryptoniac.id  |  Day {days}/90\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"{'📈' if dr >= 0 else '📉'} Daily P&L: {dr:+.2%}\n"
-        f"💰 Portfolio: Rp {pv:,.0f}\n"
-        f"📈 Total Return: {tot_ret:+.2%}\n"
-        f"💸 Costs: Rp {costs:,.0f}\n"
-        f"⏰ Session: {session}\n"
-        f"\n🧠 BTC Signal: {sig_str} ({sig:.2f})\n"
-        f"🔄 Rebalance: {rebal_reason}\n"
+        f"{'📈' if dr >= 0 else '📉'} Daily P&L : {dr:+.2%}\n"
+        f"💰 Portfolio  : Rp {pv:,.0f}\n"
+        f"📈 Total Ret  : {tot_ret:+.2%}\n"
+        f"📅 Ann. Ret   : {ar_lbl}\n"
+        f"💸 Costs      : Rp {costs:,.0f}\n"
+        f"⏰ Session    : {session}\n"
+        f"\n🧠 BTC Signal  : {sig_lbl}\n"
+        f"🔄 Rebalance  : {rebal_reason} | {rdir}\n"
         f"\n⚖️ Top Weights:\n{top_w}\n"
         f"{bm_line}"
-        f"\n📐 Sharpe: {sharpe_label} | MaxDD: {max_dd:.1%}\n"
+        f"\n📐 Risk Metrics:\n"
+        f"  Sharpe  : {sh_lbl}\n"
+        f"  Sortino : {sortino_lbl}\n"
+        f"  Calmar  : {calmar_lbl}\n"
+        f"  Max DD  : {max_dd:.1%}\n"
+        f"  IR/BTC  : {ir_lbl}\n"
+        f"\n🎯 Win Stats (all days):\n"
+        f"  Win Rate      : {wr:.0%}\n"
+        f"  Profit Factor : {pf_lbl}\n"
+        f"  Streak        : {streak_lbl}\n"
         f"\n🚦 Go-Live: {days}/90 | "
         f"{'🟢 On Track' if days >= 30 and sharpe > 0.5 else '🟡 Building'}\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"<i>{ts_wib()}</i>"
     )
 
+    if not ok:
+        print("  ⚠️  Daily alert failed — check Telegram token/chat_id")
+
+    # Drawdown alert — tidak pakai karakter < >
     if max_dd < -0.10:
         level  = "🚨 CRITICAL" if max_dd <= -0.15 else "⚠️ WARNING"
         action = "\n⚡ Reduce all positions 50%!" if max_dd <= -0.15 else "\n→ Monitor closely"
         send_telegram(
             f"{level} <b>DRAWDOWN ALERT</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"📉 Current DD: {max_dd:.2%}\n"
-            f"🎯 Limit: -15%\n"
-            f"💰 Portfolio: Rp {pv:,.0f}{action}"
+            f"📉 Current DD : {max_dd:.2%}\n"
+            f"🎯 Limit      : -15%\n"
+            f"💰 Portfolio  : Rp {pv:,.0f}{action}"
         )
 
+    # Weekly chart — Monday
     weekly_lock  = Path(cfg.LOG_DIR) / "weekly_sent.txt"
     already_sent = (
         weekly_lock.exists() and
         weekly_lock.read_text().strip() == today_wib()
     )
+
     if now_wib().weekday() == 0 and days > 0 and not already_sent:
         weekly_lock.write_text(today_wib())
         chart_bytes = build_weekly_chart(pnl_path, trades_path, sig_path, cfg)
@@ -433,7 +593,7 @@ def send_daily_alert(result: dict, metrics: dict, cfg, pnl_path, trades_path, si
                 chart_bytes,
                 f"📊 <b>Weekly Chart — Week {days // 7}</b>\n"
                 f"Cryptoniac.id | Phase 7C\n"
-                f"Strategy: {tot_ret:+.2%} | Sharpe: {sharpe_label}"
+                f"Strategy: {tot_ret:+.2%} | Sharpe: {sh_lbl}"
             )
             print(f"  {'✅' if ok else '❌'} Weekly chart sent")
         else:
@@ -443,9 +603,12 @@ def send_daily_alert(result: dict, metrics: dict, cfg, pnl_path, trades_path, si
             f"📊 <b>WEEKLY REPORT — Week {days // 7}</b>\n"
             f"Cryptoniac.id | Phase 7C\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"📈 Total Return: {tot_ret:+.2%}\n"
-            f"📐 Sharpe: {sharpe_label}\n"
-            f"📉 Max DD: {max_dd:.1%}\n"
+            f"📈 Total Return : {tot_ret:+.2%}\n"
+            f"📐 Sharpe       : {sh_lbl}\n"
+            f"🌊 Sortino      : {sortino_lbl}\n"
+            f"🏔️ Calmar       : {calmar_lbl}\n"
+            f"📉 Max DD       : {max_dd:.1%}\n"
+            f"🎯 Win Rate     : {wr:.0%}\n"
             f"{bm_line}"
             f"\n🚦 {days}/90 hari | "
             f"{'✅' if glc.get('sharpe_met') else '⏳'} Sharpe | "
@@ -454,18 +617,19 @@ def send_daily_alert(result: dict, metrics: dict, cfg, pnl_path, trades_path, si
             f"<i>cryptoniac.id</i>"
         )
 
+    # Go-live!
     if glc.get("ready_for_live"):
         send_telegram(
             f"🎉 <b>GO-LIVE CRITERIA MET!</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"✅ {days} days paper traded\n"
-            f"✅ Sharpe: {sharpe:.2f}\n"
-            f"✅ Max DD: {max_dd:.2%}\n"
-            f"✅ Total Return: {tot_ret:+.2%}\n"
+            f"✅ Sharpe  : {sharpe:.2f}\n"
+            f"✅ Sortino : {sortino:.2f}\n"
+            f"✅ Max DD  : {max_dd:.2%}\n"
+            f"✅ Total   : {tot_ret:+.2%}\n"
             f"\n🚀 Start LIVE: Rp 500k-1jt\n"
             f"<b>Built by Suja Dewa — cryptoniac.id</b>"
         )
-
 
 # ============================================================
 # CONFIG
@@ -474,7 +638,6 @@ def send_daily_alert(result: dict, metrics: dict, cfg, pnl_path, trades_path, si
 class Config:
     ASSETS: List[str] = field(default_factory=lambda: [
         "BTC-USD", "ETH-USD", "SOL-USD", "BNB-USD", "ADA-USD", "XRP-USD"])
-
     INITIAL_CAPITAL:    float = 10_000_000
     MIN_POSITION:       float = 0.05
     MAX_POSITION:       float = 0.30
@@ -483,8 +646,6 @@ class Config:
     MAX_LEVERAGE:       float = 1.0
     LOOKBACK_DAYS:      int   = 90
     TOTAL_COST_BPS:     float = 20.0
-    # [FIX-3] Slippage sekarang per-asset via SLIPPAGE_BPS_PER_ASSET dict
-    # SLIPPAGE_BPS dan MARKET_IMPACT_BPS tetap sebagai fallback
     SLIPPAGE_BPS:       float = 15.0   # fallback kalau asset tidak ada di dict
     MARKET_IMPACT_BPS:  float = 5.0
     MIN_PAPER_DAYS:     int   = 90
@@ -503,7 +664,6 @@ class Config:
     NY_END:             int   = 4
     SESSION_ONLY_REBALANCE: bool = True
 
-
 # ============================================================
 # SESSION DETECTOR
 # ============================================================
@@ -519,67 +679,52 @@ def get_active_session(cfg: Config) -> Optional[str]:
 def should_rebalance_session(cfg: Config) -> bool:
     return True if not cfg.SESSION_ONLY_REBALANCE else get_active_session(cfg) is not None
 
-
 # ============================================================
 # ML SIGNAL ENGINE
 # [FIX-1] build_ml_features — hapus MA200, pakai MA20/MA50/MA100
-#          yang realistis untuk data 300 hari
 # [FIX-2] Per-asset XGBoost — tiap aset train model sendiri
 # ============================================================
 
 def build_ml_features(close: pd.Series, volume: pd.Series = None) -> pd.DataFrame:
-    """
-    Build feature matrix dari price data.
-    [FIX-1] Hapus MA200 (butuh 200+ baris, menyebabkan semua NaN dan XGBoost fallback).
-    Ganti dengan MA20/MA50/MA100 yang realistis untuk data 120-300 hari.
-    Semua features dinormalisasi agar scale-invariant.
-    """
     df = pd.DataFrame(index=close.index)
 
-    # ── Trend features (MA20, MA50, MA100 — tidak pakai MA200 lagi) ──────────
     ma20  = close.rolling(20).mean()
     ma50  = close.rolling(50).mean()
     ma100 = close.rolling(100).mean()
 
-    df["price_vs_ma20"]  = close / (ma20  + 1e-8) - 1   # short-term trend
-    df["price_vs_ma50"]  = close / (ma50  + 1e-8) - 1   # medium-term trend
-    df["price_vs_ma100"] = close / (ma100 + 1e-8) - 1   # longer-term trend
-    df["ma20_vs_ma50"]   = ma20  / (ma50  + 1e-8) - 1   # short vs medium
-    df["ma50_vs_ma100"]  = ma50  / (ma100 + 1e-8) - 1   # medium vs long
+    df["price_vs_ma20"]  = close / (ma20  + 1e-8) - 1
+    df["price_vs_ma50"]  = close / (ma50  + 1e-8) - 1
+    df["price_vs_ma100"] = close / (ma100 + 1e-8) - 1
+    df["ma20_vs_ma50"]   = ma20  / (ma50  + 1e-8) - 1
+    df["ma50_vs_ma100"]  = ma50  / (ma100 + 1e-8) - 1
 
-    # ── Momentum features ─────────────────────────────────────────────────────
     df["ret1"]  = close.pct_change(1)
     df["ret5"]  = close.pct_change(5)
     df["ret10"] = close.pct_change(10)
     df["ret20"] = close.pct_change(20)
 
-    # ── MACD ──────────────────────────────────────────────────────────────────
     ema12 = close.ewm(span=12, adjust=False).mean()
     ema26 = close.ewm(span=26, adjust=False).mean()
     macd  = ema12 - ema26
     sig9  = macd.ewm(span=9, adjust=False).mean()
     macd_hist     = macd - sig9
     macd_hist_std = macd_hist.rolling(30).std() + 1e-8
-    df["macd_norm"] = macd_hist / macd_hist_std   # normalized
+    df["macd_norm"] = macd_hist / macd_hist_std
 
-    # ── RSI ───────────────────────────────────────────────────────────────────
     d    = close.diff()
     gain = d.where(d > 0, 0).rolling(14).mean()
     loss = (-d.where(d < 0, 0)).rolling(14).mean()
     df["rsi"]      = 100 - 100 / (1 + gain / (loss + 1e-8))
-    df["rsi_norm"] = df["rsi"] / 100   # scale 0-1
+    df["rsi_norm"] = df["rsi"] / 100
 
-    # ── Bollinger %B ──────────────────────────────────────────────────────────
     sd20 = close.rolling(20).std() + 1e-8
     df["bb_pct"] = (close - (ma20 - 2*sd20)) / (4*sd20)
 
-    # ── Volatility regime ─────────────────────────────────────────────────────
     ret_daily      = close.pct_change()
     df["vol_21"]   = ret_daily.rolling(21).std() * np.sqrt(252)
     df["vol_ratio"] = (ret_daily.rolling(5).std() /
                        (ret_daily.rolling(21).std() + 1e-8))
 
-    # ── Volume features ───────────────────────────────────────────────────────
     if volume is not None:
         vol_ma          = volume.rolling(20).mean() + 1e-8
         df["vol_spike"] = volume / vol_ma
@@ -599,19 +744,13 @@ def train_xgb_signal(
     min_train: int    = 60,
     asset_name: str   = "UNKNOWN",
 ) -> Tuple[Optional[object], Optional[List[str]], float]:
-    """
-    Train XGBoost classifier per-asset (walk-forward).
-    [FIX-1] Menggunakan features tanpa MA200 agar tidak NaN.
-    [FIX-2] Dipanggil per-asset, bukan hanya BTC.
-    """
     if not XGB_AVAILABLE:
         return None, None, 0.5
 
     try:
         feat_df = build_ml_features(close, volume)
+        target  = (close.pct_change().shift(-1) > 0).astype(int)
 
-        # Target: return BESOK > 0
-        target   = (close.pct_change().shift(-1) > 0).astype(int)
         combined = feat_df.copy()
         combined["__target__"] = target
         combined = combined.dropna()
@@ -693,16 +832,16 @@ class SignalEngine:
     def get_onchain(self) -> dict:
         """
         [FIX-4] FNG sekarang disimpan sebagai 0-1 scale (raw/100),
-        tidak diinvert lagi. FNG tinggi = greed = bullish = nilai tinggi.
-        Konsisten dengan penggunaan di rule-based signal.
+        tidak diinvert lagi. FNG tinggi = greed = momentum = nilai tinggi.
         """
         signals = {}
+
         try:
             d = self._get(f"{self.FNG_API}?limit=1&format=json")
             if d and "data" in d:
-                # [FIX-4] Dulu: 1 - fng/50 → sekarang: fng/100 (konsisten, tidak diinvert)
                 signals["fng"] = round(float(d["data"][0]["value"]) / 100, 3)
         except: pass
+
         try:
             df = yf.download("BTC-USD", period="30d", progress=False)
             if isinstance(df.columns, pd.MultiIndex): df.columns = df.columns.get_level_values(0)
@@ -713,6 +852,7 @@ class SignalEngine:
             signals["funding_proxy"] = round(
                 float(np.clip(-((m5 + m10*.5) / (v20 + 1e-8)) * .0003 / .001, -1, 1)), 3)
         except: pass
+
         try:
             d = self._get(f"{self.MEMPOOL_API}/mining/hashrate/3m")
             if d and "hashrates" in d:
@@ -721,6 +861,7 @@ class SignalEngine:
                     signals["hashrate"] = round(
                         float(np.clip((hrs[-1] - hrs[0]) / (hrs[0] + 1e-8) * 5, -1, 1)), 3)
         except: pass
+
         try:
             df = yf.download("BTC-USD", period="10d", progress=False)
             if isinstance(df.columns, pd.MultiIndex): df.columns = df.columns.get_level_values(0)
@@ -730,19 +871,13 @@ class SignalEngine:
             c = df["Close"].squeeze().iloc[-5:]
             signals["taker_proxy"] = round(float(((c - o) / ((h - l).clip(lower=1e-8))).mean()), 3)
         except: pass
+
         return signals
 
     def _compute_rule_based(self, close: pd.Series, volume: pd.Series = None) -> float:
-        """
-        Rule-based signal untuk satu aset.
-        Dipakai sebagai fallback kalau XGBoost tidak tersedia,
-        dan sebagai 30% blend kalau XGBoost berhasil.
-        [FIX-4] FNG dibaca raw 0-1, tidak diinvert.
-        """
         try:
             scores = []
 
-            # Trend
             ma50  = close.rolling(50).mean().iloc[-1]
             ma100 = close.rolling(100).mean().iloc[-1]
             price = close.iloc[-1]
@@ -752,7 +887,6 @@ class SignalEngine:
                      0.40 if price < ma100 else 0.5)
             scores.append(("trend", trend, 0.30))
 
-            # Momentum
             ret5  = float(close.pct_change(5).iloc[-1])
             ret20 = float(close.pct_change(20).iloc[-1])
             ema12 = close.ewm(span=12, adjust=False).mean()
@@ -765,7 +899,6 @@ class SignalEngine:
             mom = float(np.clip(0.5 + (ret5*2 + ret20*1.5 + macd_norm*0.05)*0.15, 0.1, 0.9))
             scores.append(("momentum", mom, 0.25))
 
-            # Mean reversion (RSI + BB)
             d    = close.diff()
             gain = d.where(d > 0, 0).rolling(14).mean().iloc[-1]
             loss = (-d.where(d < 0, 0)).rolling(14).mean().iloc[-1]
@@ -778,7 +911,6 @@ class SignalEngine:
             bb_s  = float(np.clip(1 - bb_b, 0.15, 0.85))
             scores.append(("mean_rev", rsi_s*0.6 + bb_s*0.4, 0.20))
 
-            # Volume
             vol_score = 0.5
             if volume is not None:
                 try:
@@ -792,15 +924,11 @@ class SignalEngine:
                 except: pass
             scores.append(("volume", vol_score, 0.15))
 
-            # On-chain (FNG) — [FIX-4] raw 0-1, tidak diinvert
             oc_score = 0.5
             try:
                 d2 = self._get(f"{self.FNG_API}?limit=1&format=json")
                 if d2 and "data" in d2:
                     fng_val  = float(d2["data"][0]["value"])
-                    # [FIX-4] Konsisten: FNG tinggi = greed = sedikit bearish contrarian
-                    # Tapi untuk trend-following: FNG tinggi = momentum = bullish
-                    # Pakai raw 0-1 sebagai momentum indicator
                     oc_score = float(np.clip(fng_val / 100, 0.1, 0.9))
                     if fng_val < 25:   oc_score = 0.70   # extreme fear = buy signal
                     elif fng_val > 75: oc_score = 0.30   # extreme greed = caution
@@ -817,34 +945,17 @@ class SignalEngine:
     def get_ml_signal(self, price_data: dict) -> dict:
         """
         [FIX-2] Per-asset XGBoost signal.
-        Tiap aset (BTC, ETH, SOL, BNB, ADA, XRP) train model sendiri
-        dengan data harga masing-masing. Tidak lagi broadcast sinyal BTC ke semua.
-
-        Fallback per-asset ke rule-based kalau:
-          - XGBoost tidak terinstall
-          - Data < 60 hari setelah dropna
-          - Training error
         """
         print(f"  🧠 Computing per-asset signals...")
         signals_out = {}
-
-        # Hitung rule-based BTC dulu untuk blending reference
-        btc_data = price_data.get("BTC-USD")
-        btc_rule = 0.5
-        if btc_data is not None:
-            btc_close = btc_data["Close"].squeeze()
-            btc_vol   = btc_data["Volume"].squeeze() if "Volume" in btc_data.columns else None
-            btc_rule  = self._compute_rule_based(btc_close, btc_vol)
 
         for asset, a_data in price_data.items():
             try:
                 a_close = a_data["Close"].squeeze()
                 a_vol   = a_data["Volume"].squeeze() if "Volume" in a_data.columns else None
 
-                # Rule-based per asset (pakai data harga aset sendiri)
                 rule_sig = self._compute_rule_based(a_close, a_vol)
 
-                # XGBoost per asset
                 xgb_success = False
                 xgb_signal  = 0.5
 
@@ -854,7 +965,6 @@ class SignalEngine:
                     )
                     if model is not None:
                         xgb_success = True
-                        # Print top features hanya untuk BTC (supaya tidak terlalu verbose)
                         if asset == "BTC-USD" and feat_names is not None:
                             imp  = dict(zip(feat_names, model.feature_importances_))
                             top5 = sorted(imp.items(), key=lambda x: -x[1])[:5]
@@ -863,7 +973,6 @@ class SignalEngine:
                                 bar = "█" * int(imp_val * 100)
                                 print(f"    {feat:<22}: {imp_val:.3f}  {bar}")
 
-                # Blend: 70% XGB + 30% rule-based (atau 100% rule-based kalau XGB gagal)
                 if xgb_success:
                     final = float(np.clip(0.70 * xgb_signal + 0.30 * rule_sig, 0.1, 0.9))
                     mode  = f"XGB {xgb_signal:.3f} + rule {rule_sig:.3f} → {final:.3f}"
@@ -884,7 +993,6 @@ class SignalEngine:
 
 # ============================================================
 # PORTFOLIO ENGINE
-# [FIX-3] Tiered slippage per-asset di costs()
 # ============================================================
 class PortfolioEngine:
     def __init__(self, cfg: Config):
@@ -904,6 +1012,7 @@ class PortfolioEngine:
                        bounds=[(self.cfg.MIN_POSITION, self.cfg.MAX_POSITION)]*n,
                        constraints=[{"type": "eq", "fun": lambda w: w.sum()-1}],
                        options={"maxiter": 1000})
+
         w_erc = pd.Series(
             res.x if res.success else 1/np.sqrt(np.diag(cov.values)),
             index=cov.columns
@@ -917,6 +1026,7 @@ class PortfolioEngine:
 
         alpha = 0.15 if (sig - 0.5).abs().mean() >= 0.05 else 0.0
         w     = (alpha*w_sig + (1-alpha)*w_erc)
+
         return w.clip(self.cfg.MIN_POSITION, self.cfg.MAX_POSITION).pipe(lambda x: x/x.sum())
 
     def vol_target(self, weights: pd.Series, recent_ret: pd.Series) -> pd.Series:
@@ -926,11 +1036,7 @@ class PortfolioEngine:
         return w/w.sum() if w.sum() > 0 else w
 
     def costs(self, old_w: pd.Series, new_w: pd.Series, pv: float) -> float:
-        """
-        [FIX-3] Tiered slippage per-asset.
-        BTC: 7 bps, ETH: 10 bps, SOL: 15 bps, XRP: 25 bps, ADA: 35 bps.
-        Lebih realistis dibanding flat 15 bps untuk semua aset.
-        """
+        """[FIX-3] Tiered slippage per-asset."""
         total_cost = 0.0
         for asset in old_w.index:
             turnover = abs(float(new_w.get(asset, 0)) - float(old_w.get(asset, 0))) / 2
@@ -954,7 +1060,6 @@ class PortfolioEngine:
 # ============================================================
 def run_backtest(cfg: Config, n_days: int = 90):
     print(f"\n{'='*60}\n  📐 BACKTEST — {n_days} hari historis\n{'='*60}")
-
     eng    = SignalEngine(cfg)
     port   = PortfolioEngine(cfg)
     prices = eng.get_prices()
@@ -993,8 +1098,8 @@ def run_backtest(cfg: Config, n_days: int = 90):
         tgt      = port.vol_target(tgt, (day_rets * weights).sum(axis=1))
         drift, needs_rebal = port.check_drift(weights, tgt)
         turnover = port.check_turnover(weights, tgt)
-
         is_monday = rets_df.index[i+1].weekday() == 0
+
         if (is_monday and turnover > cfg.MIN_TURNOVER_REBAL) or needs_rebal:
             c = port.costs(weights, tgt, pv); weights = tgt
         else:
@@ -1010,6 +1115,8 @@ def run_backtest(cfg: Config, n_days: int = 90):
     ann_ret = (1 + tot_ret) ** (252/len(ret_s)) - 1
     ann_vol = ret_s.std() * np.sqrt(252)
     sharpe  = ann_ret / (ann_vol + 1e-8)
+    sortino = sortino_ratio(ret_s)
+    calmar  = calmar_ratio(ret_s)
     max_dd  = float((equity / equity.expanding().max() - 1).min())
 
     bm    = compute_benchmarks(rets_df.iloc[30:], cfg.INITIAL_CAPITAL)
@@ -1019,20 +1126,32 @@ def run_backtest(cfg: Config, n_days: int = 90):
     btc_s = float(rets_df["BTC-USD"].iloc[30:].mean() /
                   (rets_df["BTC-USD"].iloc[30:].std() + 1e-8) * np.sqrt(252))
 
+    ws = win_stats(ret_s)
+
     print(f"\n  📊 Backtest Results ({len(ret_s)} hari)")
-    print(f"  {'─'*54}")
+    print(f"  {'─'*60}")
     print(f"  {'Metric':<20} {'Strategy':>10} {'BTC':>8} {'EqW':>8} {'MktCap':>8}")
-    print(f"  {'─'*54}")
+    print(f"  {'─'*60}")
     print(f"  {'Total Return':<20} {tot_ret:>+9.2%} {btc_r:>+7.2%} {ew_r:>+7.2%} {mc_r:>+7.2%}")
     print(f"  {'Ann. Return':<20} {ann_ret:>+9.2%}")
     print(f"  {'Ann. Vol':<20} {ann_vol:>9.2%}")
     print(f"  {'Sharpe':<20} {sharpe:>9.3f} {btc_s:>7.3f}")
+    print(f"  {'Sortino':<20} {sortino:>9.3f}")
+    print(f"  {'Calmar':<20} {calmar:>9.3f}")
     print(f"  {'Max Drawdown':<20} {max_dd:>9.2%}")
+    print(f"  {'Win Rate':<20} {ws['win_rate']:>9.0%}")
+    print(f"  {'Profit Factor':<20} {ws['profit_factor']:>9.2f}")
     print(f"  {'Alpha vs BTC':<20} {tot_ret-btc_r:>+9.2%}")
-    print(f"  {'─'*54}")
+    print(f"  {'─'*60}")
+
     passed = sharpe >= cfg.TARGET_SHARPE and max_dd >= cfg.TARGET_MAX_DD
     print(f"\n  {'✅ BACKTEST PASSED' if passed else '⚠️  BACKTEST MARGINAL'}")
-    return {"total_return": tot_ret, "sharpe": sharpe, "max_drawdown": max_dd, "passed": passed}
+
+    return {
+        "total_return": tot_ret, "sharpe": sharpe, "sortino": sortino,
+        "calmar": calmar, "max_drawdown": max_dd, "passed": passed,
+        "win_stats": ws,
+    }
 
 
 # ============================================================
@@ -1070,11 +1189,10 @@ class PaperTrader:
 
     def run(self) -> dict:
         print(f"\n{'='*60}\n📅 UPDATE — {ts_wib()}\n{'='*60}")
-
         session    = get_active_session(self.cfg)
         in_session = session is not None
-        print(f"\n⏰ Session: {session or 'Off-Hours (no rebalance)'}")
 
+        print(f"\n⏰ Session: {session or 'Off-Hours (no rebalance)'}")
         print("\n📊 Fetching prices...")
         price_data = self.sig_engine.get_prices()
         if not price_data: print("❌ No data"); return {}
@@ -1089,8 +1207,8 @@ class PaperTrader:
             c = df["Close"].squeeze().reindex(idx)
             returns[asset]    = c.pct_change().fillna(0)
             cur_prices[asset] = float(c.iloc[-1])
-        rets_df = pd.DataFrame(returns)
 
+        rets_df = pd.DataFrame(returns)
         print(f"  ✅ {len(idx)} days | Latest: {idx[-1].date()}")
         for a, p in cur_prices.items():
             print(f"     {a:<10}: ${p:>12,.2f}")
@@ -1107,6 +1225,7 @@ class PaperTrader:
         tgt_raw      = self.port_engine.compute_weights(rets_df, ml_sig)
         drift, needs_drift_rebal = self.port_engine.check_drift(self.weights, tgt_raw)
         turnover     = self.port_engine.check_turnover(self.weights, tgt_raw)
+
         strong_signal = (btc_sig >= self.cfg.SIGNAL_THRESHOLD or
                          btc_sig <= (1 - self.cfg.SIGNAL_THRESHOLD))
         can_rebal    = should_rebalance_session(self.cfg)
@@ -1126,7 +1245,9 @@ class PaperTrader:
 
         if strong_signal and in_session:
             rebal = True
-            reason.append(f"Signal kuat ({btc_sig:.2f})")
+            # [FIX-QUANT] Label arah sinyal yang jelas
+            sig_dir = signal_direction_label(btc_sig)
+            reason.append(f"Signal {sig_dir}")
 
         rebal_reason = " + ".join(reason) if reason else "Hold"
 
@@ -1189,6 +1310,7 @@ class PaperTrader:
         for a in self.cfg.ASSETS:
             row[f"weight_{a.replace('-', '_')}"] = float(w.get(a, 0))
             row[f"price_{a.replace('-', '_')}"]  = float(p.get(a, 0))
+
         df = pd.DataFrame([row]).set_index("date")
         if self.trades_f.exists():
             old = pd.read_csv(self.trades_f, index_col=0)
@@ -1221,13 +1343,15 @@ class PaperTrader:
     def metrics(self) -> dict:
         empty = {
             "days_traded": 0, "total_return": 0.0, "ann_return": 0.0,
-            "ann_vol": 0.0, "sharpe": 0.0, "max_drawdown": 0.0,
-            "total_costs": 0.0, "ir_vs_btc": None,
+            "ann_vol": 0.0, "sharpe": 0.0, "sortino": 0.0, "calmar": 0.0,
+            "max_drawdown": 0.0, "total_costs": 0.0,
+            "ir_vs_btc": None, "win_stats": {},
             "go_live_check": {
                 "min_days_met": False, "sharpe_met": False,
                 "max_dd_met": False, "ir_met": False, "ready_for_live": False
             }
         }
+
         if not self.pnl_f.exists(): return empty
 
         df = pd.read_csv(self.pnl_f, index_col=0, parse_dates=True)
@@ -1241,8 +1365,13 @@ class PaperTrader:
         n   = len(ret)
         ar  = eq.iloc[-1] ** (252/n) - 1
         av  = ret.std() * np.sqrt(252)
+
+        # Semua ratio hanya valid >= 30 hari
         sh  = float(ar/av) if (av > 0 and n >= 30) else 0.0
+        so  = sortino_ratio(ret) if n >= 30 else 0.0
+        ca  = calmar_ratio(ret)  if n >= 30 else 0.0
         md  = float((eq / eq.expanding().max() - 1).min())
+        ws  = win_stats(ret)
 
         ir = None
         if self.sig_f.exists() and n >= 30:
@@ -1256,10 +1385,12 @@ class PaperTrader:
         m = {
             "days_traded": n, "total_return": float(eq.iloc[-1]-1),
             "ann_return": float(ar), "ann_vol": float(av),
-            "sharpe": float(sh), "max_drawdown": float(md),
-            "total_costs": float(df["costs"].sum()),
-            "ir_vs_btc": ir, "last_updated": now_wib().isoformat(),
+            "sharpe": float(sh), "sortino": float(so), "calmar": float(ca),
+            "max_drawdown": float(md), "total_costs": float(df["costs"].sum()),
+            "ir_vs_btc": ir, "win_stats": ws,
+            "last_updated": now_wib().isoformat(),
         }
+
         m["go_live_check"] = {
             "min_days_met":   n  >= self.cfg.MIN_PAPER_DAYS,
             "sharpe_met":     sh >= self.cfg.TARGET_SHARPE,
@@ -1272,8 +1403,10 @@ class PaperTrader:
                 (ir or 0) >= self.cfg.TARGET_IR
             ])
         }
+
         with open(self.perf_f, "w") as f:
             json.dump(m, f, indent=2)
+
         return m
 
     def dashboard(self):
@@ -1281,25 +1414,45 @@ class PaperTrader:
         days = m.get("days_traded", 0)
         tot  = self.pv / self.cfg.INITIAL_CAPITAL - 1
         sh   = m["sharpe"]
+        so   = m.get("sortino", 0)
+        ca   = m.get("calmar", 0)
         dd   = m["max_drawdown"]
         ir   = m.get("ir_vs_btc")
+        ws   = m.get("win_stats", {})
 
         print(f"\n{'='*60}")
         print(f"  📊 PAPER TRADING DASHBOARD | Day {days}/90")
         print(f"  {ts_wib()}")
         print(f"{'='*60}")
+
         print(f"\n  💰 RETURNS")
         print(f"     Total Return : {tot:>+8.2%}  (Rp {self.pv:,.0f})")
-        print(f"     Ann. Return  : {m.get('ann_return',0):>+8.2%}")
+        # [FIX-QUANT] Ann return disembunyikan jika < 30 hari — meaningless otherwise
+        ar_disp = f"{m.get('ann_return',0):>+8.2%}" if days >= 30 else "  N/A (min 30d)"
+        print(f"     Ann. Return  : {ar_disp}")
         print(f"     Ann. Vol     : {m.get('ann_vol',0):>8.2%}")
-        print(f"\n  📐 RISK")
-        sh_disp = f"{sh:>7.3f}" if days >= 30 else "  N/A <30d"
-        print(f"     {'✅' if sh>=.8 else '🟡' if sh>0 else '⚠️ '} Sharpe : {sh_disp}  (≥0.8)")
-        print(f"     {'✅' if dd>=-.15 else '⚠️ '} Max DD : {dd:>7.2%}  (≥-15%)")
+
+        print(f"\n  📐 RISK METRICS")
+        sh_disp = f"{sh:>7.3f}" if days >= 30 else "  N/A (min 30d)"
+        so_disp = f"{so:>7.3f}" if days >= 30 else "  N/A (min 30d)"
+        ca_disp = f"{ca:>7.3f}" if days >= 30 else "  N/A (min 30d)"
+        print(f"     {'✅' if sh>=.8   else '🟡' if sh>0   else '⚠️ '} Sharpe  : {sh_disp}  (≥0.8)")
+        print(f"     {'✅' if so>=1.0  else '🟡' if so>0   else '⚠️ '} Sortino : {so_disp}  (≥1.0)")
+        print(f"     {'✅' if ca>=0.5  else '🟡' if ca>0   else '⚠️ '} Calmar  : {ca_disp}  (≥0.5)")
+        print(f"     {'✅' if dd>=-.15 else '⚠️ '} Max DD  : {dd:>7.2%}  (≥-15%)")
         if ir is not None:
-            print(f"     {'✅' if ir>=.3 else '🟡' if ir>0 else '⚠️ '} IR BTC : {ir:>7.3f}  (≥0.30)")
+            print(f"     {'✅' if ir>=.3 else '🟡' if ir>0 else '⚠️ '} IR/BTC  : {ir:>7.3f}  (≥0.30)")
         else:
-            print(f"     ⏳ IR BTC : N/A <30d  (≥0.30)")
+            print(f"     ⏳ IR/BTC  : N/A (min 30d)  (≥0.30)")
+
+        if ws:
+            print(f"\n  🎯 WIN STATS")
+            streak = ws.get("streak", 0)
+            streak_str = f"{streak}W 🔥" if streak > 0 else f"{abs(streak)}L ❄️" if streak < 0 else "—"
+            pf = ws.get("profit_factor", 0)
+            print(f"     Win Rate      : {ws.get('win_rate',0):.0%}")
+            print(f"     Profit Factor : {pf:.2f}" if pf != float("inf") else "     Profit Factor : ∞")
+            print(f"     Streak        : {streak_str}")
 
         glc = m.get("go_live_check", {})
         print(f"\n  🚦 GO-LIVE")
@@ -1315,6 +1468,7 @@ class PaperTrader:
             print("\n  🎉 READY FOR LIVE! Start Rp 500k-1jt")
         else:
             print(f"\n  ⏳ {max(0, self.cfg.MIN_PAPER_DAYS-days)} hari lagi minimum")
+
         print(f"\n{'='*60}")
 
 
@@ -1322,17 +1476,21 @@ class PaperTrader:
 # MAIN
 # ============================================================
 def run_paper_trade():
-    print(f"\n🚀 Starting paper trade v2: {ts_wib()}")
+    print(f"\n🚀 Starting paper trade v2.1: {ts_wib()}")
     print("  [FIX-1] HISTORY_DAYS=300, no MA200 in features")
     print("  [FIX-2] Per-asset XGBoost signal")
     print("  [FIX-3] Tiered slippage per asset")
     print("  [FIX-4] FNG standardized 0-1 scale")
+    print("  [FIX-TELE] No HTML special chars in Telegram labels")
+    print("  [QUANT] Sortino + Calmar + Win Stats added")
+
     cfg    = Config()
     trader = PaperTrader(cfg)
 
     try:
         result = trader.run()
         trader.dashboard()
+
         if result:
             m = trader.metrics()
             send_daily_alert(result, m, cfg,
@@ -1340,6 +1498,7 @@ def run_paper_trade():
             print("\n📲 Telegram alert sent! ✅")
         else:
             send_telegram("⚠️ Paper trader: no result returned today")
+
     except Exception as e:
         print(f"❌ Error: {e}")
         try: send_telegram(f"🚨 Paper trader ERROR:\n{str(e)[:300]}")
