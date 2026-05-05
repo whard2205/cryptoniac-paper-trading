@@ -7,3 +7,4 @@ xgboost
 requests
 matplotlib
 schedule
+hmmlearn>=0.3.0
