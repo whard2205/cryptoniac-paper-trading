@@ -22,7 +22,7 @@
     "n_wins": 22,
     "n_losses": 16
   },
-  "last_updated": "2026-05-06T21:06:02.659690+07:00",
+  "last_updated": "2026-05-06T23:23:58.254323+07:00",
   "go_live_check": {
     "min_days_met": false,
     "sharpe_met": true,
