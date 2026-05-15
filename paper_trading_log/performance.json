@@ -7,8 +7,8 @@
   "sortino": 3.9406598696576833,
   "calmar": 14.135124721405491,
   "max_drawdown": -0.0535355576158153,
-  "total_costs": 30635.794640124932,
-  "ir_vs_btc": -0.3815771240597808,
+  "total_costs": 34127.08805000625,
+  "ir_vs_btc": -0.0882815954431055,
   "win_stats": {
     "win_rate": 0.574468085106383,
     "avg_win": 0.0148327124124908,
@@ -22,7 +22,7 @@
     "n_wins": 27,
     "n_losses": 20
   },
-  "last_updated": "2026-05-15T16:48:40.552700+07:00",
+  "last_updated": "2026-05-15T21:03:11.292315+07:00",
   "go_live_check": {
     "min_days_met": false,
     "sharpe_met": true,
