@@ -8,7 +8,7 @@
   "calmar": -0.7989245879038789,
   "max_drawdown": -0.3157897868421271,
   "total_costs": 61475.892215226704,
-  "ir_vs_btc": -0.27533982519530337,
+  "ir_vs_btc": -0.35152803198516874,
   "win_stats": {
     "win_rate": 0.4961832061068702,
     "avg_win": 0.01542370225617038,
@@ -22,7 +22,7 @@
     "n_wins": 65,
     "n_losses": 66
   },
-  "last_updated": "2026-08-07T15:13:51.279048+07:00",
+  "last_updated": "2026-08-07T19:57:22.754379+07:00",
   "go_live_check": {
     "min_days_met": true,
     "sharpe_met": false,
